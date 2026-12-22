@@ -150,7 +150,8 @@ fn k2_render(r: K2Receipt, fmt: blood.diag.RenderFormat) -> blood.diag.Rendered 
     text.push("\n")
     if r.slowest is .Some(rows) { k2_text_slowest(mut text, rows) }
     for note in r.expect_notes { text.push("${note}\n") }
-    blood.diag.Rendered { text, code: r.exit_code }
+    let doc = if fmt is .Tty { k2_build_test_doc(r, strip) } else { Option<blood.diag.HumanDoc>.None }
+    blood.diag.Rendered { text, code: r.exit_code, doc }
 }
 
 // ---- The one wire form of a receipt. Typed state is projected here, never read back. --------

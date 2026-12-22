@@ -28,7 +28,8 @@ priv fn numbered_lines(text: str) -> str {
 
 pub fn render_show(name: str, hash: blood.Hash, text: str, fmt: RenderFormat) -> Rendered {
     match fmt {
-        RenderFormat.Tty | RenderFormat.Compact => Rendered.with_code(numbered_lines(text), ExitCode.Ok)
+        RenderFormat.Tty => Rendered { text: numbered_lines(text), code: ExitCode.code(ExitCode.Ok), doc: Option.Some(HumanDoc.Show { text: text.clone() }) }
+        RenderFormat.Compact => Rendered.with_code(numbered_lines(text), ExitCode.Ok)
         RenderFormat.Json => Rendered.json(ShowJson { ok: true, name: name.clone(), hash: blood.Hash.hex(hash), text: text.clone() }, ExitCode.code(ExitCode.Ok))
     }
 }
@@ -72,6 +73,6 @@ pub fn render_lint_with_contexts(report: blood.lint.LintReport, contexts: Map<st
         return Rendered.with_code(move out, code)
     }
     let spans: Vec<Option<ws.FileSpan>> = [lookup_ctx_file_span(contexts, f.def_name, f.site) for f in items]
-    if fmt is RenderFormat.Tty { Rendered.with_code(blood.lint.LintReport.render_human_with_spans(report, spans), code) }
+    if fmt is RenderFormat.Tty { Rendered { text: blood.lint.LintReport.render_human_with_spans(report, spans), code: ExitCode.code(code), doc: Option.Some(build_lint_doc(report, contexts)) } }
     else { Rendered.with_code("${blood.lint.LintReport.render_json_with_spans(report, spans)}\n", code) }
 }

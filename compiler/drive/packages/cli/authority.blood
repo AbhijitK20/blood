@@ -162,7 +162,12 @@ priv fn pkg_cli_render_authority(cmd: str, fmt: blood.diag.RenderFormat, current
             out.push("    grants:   ${it.snippet}\n")
         }
     }
-    blood.diag.Rendered { text: out, code: PKG_EXIT_AUTHORITY_REQUIRED }
+    let doc = if fmt is blood.diag.RenderFormat.Tty {
+        Option.Some(pkg_build_authority_doc(cmd, current_manifest, issues))
+    } else {
+        Option<blood.diag.HumanDoc>.None
+    }
+    blood.diag.Rendered { text: out, code: PKG_EXIT_AUTHORITY_REQUIRED, doc }
 }
 
 /// Whether `dep_name` is a direct external `test_deps` entry of `root` and not in its production

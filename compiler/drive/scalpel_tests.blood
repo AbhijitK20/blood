@@ -1,0 +1,230 @@
+/// Unit tests for Scalpel output-mode detection, env overrides, and driver doc attachment.
+namespace blood.drive;
+
+priv fn sc_env(pairs: [(str, str)]) -> std.sys.EnvMap {
+    let m = std.sys.EnvMap.empty()
+    for (k, v) in pairs {
+        m = try { m.set(k, v)? } catch { std.Malformed { .. } => std.sys.EnvMap.empty() }
+    }
+    m
+}
+
+pub layer ScEnvTruecolor: std.sys.Env {
+    fn var(name: str) -> Option<str> { sc_env([("COLORTERM", "truecolor"), ("TERM", "xterm-256color"), ("COLUMNS", "96")]).get(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { sc_env([("COLORTERM", "truecolor"), ("TERM", "xterm-256color"), ("COLUMNS", "96")]).get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { sc_env([("COLORTERM", "truecolor"), ("TERM", "xterm-256color"), ("COLUMNS", "96")]).entries_bytes() }
+    fn arg(_i: u64) -> Option<str> { Option.None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { Option.None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+pub layer ScEnv256: std.sys.Env {
+    fn var(name: str) -> Option<str> { sc_env([("TERM", "xterm-256color"), ("COLUMNS", "40")]).get(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { sc_env([("TERM", "xterm-256color"), ("COLUMNS", "40")]).get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { sc_env([("TERM", "xterm-256color"), ("COLUMNS", "40")]).entries_bytes() }
+    fn arg(_i: u64) -> Option<str> { Option.None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { Option.None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+pub layer ScEnvAgent: std.sys.Env {
+    fn var(name: str) -> Option<str> { sc_env([("COLORTERM", "truecolor"), ("BLOOD_AGENT", "1")]).get(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { sc_env([("COLORTERM", "truecolor"), ("BLOOD_AGENT", "1")]).get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { sc_env([("COLORTERM", "truecolor"), ("BLOOD_AGENT", "1")]).entries_bytes() }
+    fn arg(_i: u64) -> Option<str> { Option.None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { Option.None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+pub layer ScEnvCi: std.sys.Env {
+    fn var(name: str) -> Option<str> { sc_env([("COLORTERM", "truecolor"), ("CI", "true")]).get(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { sc_env([("COLORTERM", "truecolor"), ("CI", "true")]).get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { sc_env([("COLORTERM", "truecolor"), ("CI", "true")]).entries_bytes() }
+    fn arg(_i: u64) -> Option<str> { Option.None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { Option.None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+pub layer ScEnvNoColor: std.sys.Env {
+    fn var(name: str) -> Option<str> { sc_env([("COLORTERM", "truecolor"), ("NO_COLOR", "1"), ("FORCE_COLOR", "1")]).get(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { sc_env([("COLORTERM", "truecolor"), ("NO_COLOR", "1"), ("FORCE_COLOR", "1")]).get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { sc_env([("COLORTERM", "truecolor"), ("NO_COLOR", "1"), ("FORCE_COLOR", "1")]).entries_bytes() }
+    fn arg(_i: u64) -> Option<str> { Option.None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { Option.None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+pub layer ScEnvCliColorZero: std.sys.Env {
+    fn var(name: str) -> Option<str> { sc_env([("COLORTERM", "truecolor"), ("CLICOLOR", "0"), ("COLUMNS", "80")]).get(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { sc_env([("COLORTERM", "truecolor"), ("CLICOLOR", "0"), ("COLUMNS", "80")]).get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { sc_env([("COLORTERM", "truecolor"), ("CLICOLOR", "0"), ("COLUMNS", "80")]).entries_bytes() }
+    fn arg(_i: u64) -> Option<str> { Option.None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { Option.None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+pub layer ScEnvDumb: std.sys.Env {
+    fn var(name: str) -> Option<str> { sc_env([("TERM", "dumb")]).get(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { sc_env([("TERM", "dumb")]).get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { sc_env([("TERM", "dumb")]).entries_bytes() }
+    fn arg(_i: u64) -> Option<str> { Option.None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { Option.None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+pub layer ScEnvForcePipe: std.sys.Env {
+    fn var(name: str) -> Option<str> { sc_env([("FORCE_COLOR", "1"), ("COLORTERM", "truecolor")]).get(name) }
+    fn var_bytes(name: str) -> Option<std.bytes.Bytes> { sc_env([("FORCE_COLOR", "1"), ("COLORTERM", "truecolor")]).get_bytes(name) }
+    fn vars_bytes() -> Vec<std.sys.EnvEntryBytes> { sc_env([("FORCE_COLOR", "1"), ("COLORTERM", "truecolor")]).entries_bytes() }
+    fn arg(_i: u64) -> Option<str> { Option.None }
+    fn arg_bytes(_i: u64) -> Option<std.bytes.Bytes> { Option.None }
+    fn hostname() -> str fails { std.sys.IoError } { "test" }
+}
+
+pub layer ScStdioBothTty: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { true }
+}
+
+pub layer ScStdioPipe: std.sys.Stdio {
+    fn read_in(mut _into: std.bytes.Bytes) -> u64 fails { std.sys.IoError } { 0 }
+    fn write_out(_b: [u8]) fails { std.sys.IoError } {}
+    fn write_err_bytes(_b: [u8]) fails { std.sys.IoError } {}
+    fn eprintln(_s: str) {}
+    fn is_tty(_fd: i32) -> bool { false }
+}
+
+priv fn sc_sample_output() -> DriveOutput {
+    let frame = blood.diag.DiagFrame {
+        severity: blood.diag.Severity.Error,
+        code: "type_mismatch",
+        loc: "src/a.blood:1:1",
+        head: "expected `str`, found `u64`",
+        end: "blood guide language",
+    }
+    DriveOutput {
+        rendered: blood.diag.Rendered {
+            text: "error: expected str, found u64\n",
+            code: 1u8,
+            doc: Option.Some(blood.diag.HumanDoc.Frames { frames: [frame], footer_count: 1u64, footer_refused: 1u64 }),
+        },
+        to_stdout: false,
+        color: std.sys.ColorMode.Auto,
+        format: blood.diag.RenderFormat.Tty,
+        profile: ProfileOutput.Off,
+        style_eligible: true,
+    }
+}
+
+test "scalpel drive: resolve_output_mode precedence and env contracts" {
+    provide { ScEnvTruecolor, ScStdioBothTty, std.os.Libc } {
+        assert resolve_output_mode(std.sys.ColorMode.Always, blood.diag.RenderFormat.Json, 1i32) == OutputMode.Json
+        let m = resolve_output_mode(std.sys.ColorMode.Auto, blood.diag.RenderFormat.Tty, 1i32)
+        assert m is OutputMode.Human { depth: blood.diag.ColorDepth.Truecolor, motion: true, .. }
+        let cmp = resolve_output_mode(std.sys.ColorMode.Auto, blood.diag.RenderFormat.Compact, 1i32)
+        assert cmp is OutputMode.Plain { color: true, .. }
+    }
+    provide { ScEnv256, ScStdioBothTty, std.os.Libc } {
+        let m = resolve_output_mode(std.sys.ColorMode.Auto, blood.diag.RenderFormat.Tty, 1i32)
+        assert m is OutputMode.Human { depth: blood.diag.ColorDepth.C256, .. }
+    }
+    provide { ScEnvAgent, ScStdioBothTty, std.os.Libc } {
+        assert is_agent_env()
+        assert resolve_output_mode(std.sys.ColorMode.Always, blood.diag.RenderFormat.Tty, 1i32) == OutputMode.Agent
+    }
+    provide { ScEnvCi, ScStdioBothTty, std.os.Libc } {
+        assert is_ci_env()
+        let m = resolve_output_mode(std.sys.ColorMode.Auto, blood.diag.RenderFormat.Tty, 1i32)
+        assert m == OutputMode.Plain { color: false, depth: blood.diag.ColorDepth.Mono }
+        let mf = resolve_output_mode(std.sys.ColorMode.Always, blood.diag.RenderFormat.Tty, 1i32)
+        assert mf is OutputMode.Plain { color: true, .. }
+    }
+    provide { ScEnvNoColor, ScStdioBothTty, std.os.Libc } {
+        let m = resolve_output_mode(std.sys.ColorMode.Auto, blood.diag.RenderFormat.Tty, 1i32)
+        assert m is OutputMode.Plain { color: false, depth: blood.diag.ColorDepth.Mono }
+    }
+    provide { ScEnvDumb, ScStdioBothTty, std.os.Libc } {
+        let m = resolve_output_mode(std.sys.ColorMode.Auto, blood.diag.RenderFormat.Tty, 1i32)
+        assert m is OutputMode.Plain { color: false, .. }
+    }
+    provide { ScEnvCliColorZero, ScStdioBothTty, std.os.Libc } {
+        let m = resolve_output_mode(std.sys.ColorMode.Auto, blood.diag.RenderFormat.Tty, 1i32)
+        assert m is OutputMode.Human { depth: blood.diag.ColorDepth.Mono, motion: false, .. }
+    }
+    provide { ScEnvForcePipe, ScStdioPipe, std.os.Libc } {
+        // FORCE_COLOR turns color on in a pipe without changing Plain format into Human.
+        let m = resolve_output_mode(std.sys.ColorMode.Auto, blood.diag.RenderFormat.Tty, 1i32)
+        assert m is OutputMode.Plain { color: true, .. }
+    }
+}
+
+test "scalpel drive: format_terminal_output preserves plain text and respects CLICOLOR=0 / agent / profile" {
+    let sample = sc_sample_output()
+    provide { ScEnvTruecolor, ScStdioBothTty, std.os.Libc } {
+        let s = resolve_output_color_streams(sample)
+        assert s.use_scalpel && s.stderr && !s.stdout
+        let txt = format_terminal_output(sample, s)
+        assert txt.contains("\x1b[") && txt.contains("╭╴") && txt.contains("src/a.blood:1:1")
+        assert !sample.rendered.text.contains("\x1b[")
+        let prof_out = DriveOutput { profile: ProfileOutput.Json, ..sample.clone() }
+        assert format_terminal_output(prof_out, s) == "error: expected str, found u64\n"
+    }
+    provide { ScEnvCliColorZero, ScStdioBothTty, std.os.Libc } {
+        let s = resolve_output_color_streams(sample)
+        assert s.mono_frames && !s.stderr
+        let txt = format_terminal_output(sample, s)
+        assert !txt.contains("\x1b[") && txt.contains("╭╴src/a.blood:1:1")
+    }
+    provide { ScEnvAgent, ScStdioBothTty, std.os.Libc } {
+        let s = resolve_output_color_streams(sample)
+        assert s == ColorStreams.plain()
+        assert format_terminal_output(sample, s) == "error: expected str, found u64\n"
+    }
+
+    // Show/Guide are never mutated by column-0 prefix styling when Scalpel is inactive.
+    let show_r = blood.diag.render_show("app.f", blood.Hash { a: 0, b: 0, c: 0, d: 0 }, "error: literal\n", blood.diag.RenderFormat.Tty)
+    assert show_r.doc is Option.Some(blood.diag.HumanDoc.Show { .. })
+    let show_out = DriveOutput {
+        rendered: show_r,
+        to_stdout: true,
+        color: std.sys.ColorMode.Always,
+        format: blood.diag.RenderFormat.Tty,
+        profile: ProfileOutput.Off,
+        style_eligible: true,
+    }
+    let plain_col = format_terminal_output(show_out, ColorStreams { stdout: true, stderr: true })
+    assert !plain_col.contains("\x1b[")
+    let show_cmp = blood.diag.render_show("app.f", blood.Hash { a: 0, b: 0, c: 0, d: 0 }, "fn f() {}\n", blood.diag.RenderFormat.Compact)
+    assert show_cmp.doc is Option.None
+}
+
+test "scalpel drive: guide, clean, and test receipt doc attachment" {
+    let g_tty = exec_guide("", blood.diag.RenderFormat.Tty)
+    assert g_tty.doc is Option.Some(blood.diag.HumanDoc.Guide { .. })
+    let g_cmp = exec_guide("", blood.diag.RenderFormat.Compact)
+    assert g_cmp.doc is Option.None && g_tty.text == g_cmp.text
+    let g_std = exec_guide("std", blood.diag.RenderFormat.Tty)
+    assert g_std.text == guide_std_text()
+
+    let clean = qv2_clean("check")
+    assert clean.text == "ok: check\n"
+    assert clean.doc is Option.Some(blood.diag.HumanDoc.Clean { verb: "clean", .. })
+
+    let base = K2Receipt {
+        ok: true, exit_code: 0u8, listed: 1u64, picked: 1u64, executed: 1u64, passed: 1u64,
+        choices: [K2Choice {
+            name: "app.a.works", id: "1", depth: 0u32, reason: K2Reason.Direct,
+            tier: Option.Some(blood.query.TestTier.Pure),
+            engine: Option.Some(blood.runner.TestEngine.Vm),
+            cases: 1u64,
+            observation: Option.Some(blood.runner.TestObservation { engine: blood.runner.TestEngine.Vm, stop: blood.runner.TestStop.Complete, ran: 1u64 }),
+        }],
+    }
+    assert k2_render(base.clone(), blood.diag.RenderFormat.Tty).doc is Option.Some(blood.diag.HumanDoc.TestReceipt { .. })
+    assert k2_render(base.clone(), blood.diag.RenderFormat.Compact).doc is Option.None
+    let listed = K2Receipt { listing: true, ..base }
+    assert k2_render(listed, blood.diag.RenderFormat.Tty).doc is Option.None
+}

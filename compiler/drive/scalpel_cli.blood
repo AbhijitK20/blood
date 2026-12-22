@@ -1,0 +1,461 @@
+/// Driver-side Scalpel output-mode detection (TTY / agent / CI / color depth / width) and
+/// builders that attach structured `blood.diag.HumanDoc` values without altering `Rendered.text`.
+namespace blood.drive;
+
+/// Top-level output classification checked from highest to lowest precedence:
+/// `Json` > `Agent` > `Plain` > `Human`.
+@derive(std.Eq, std.Show, Copy)
+pub enum OutputMode {
+    Json
+    Agent
+    Plain { color: bool, depth: blood.diag.ColorDepth }
+    Human { depth: blood.diag.ColorDepth, width: u64, motion: bool }
+}
+
+priv fn env_is_non_empty(name: str) -> bool needs { std.sys.Env } {
+    std.sys.Env.var(name) is Option.Some(v) && v.len() > 0u64
+}
+
+priv fn env_is_truthy(name: str) -> bool needs { std.sys.Env } {
+    let Option.Some(v) = std.sys.Env.var(name) else { return false }
+    v.len() > 0u64 && v != "0" && v != "false" && v != "FALSE"
+}
+
+priv fn env_is_force_color() -> bool needs { std.sys.Env } {
+    let f = std.sys.Env.var("FORCE_COLOR") ?? ""
+    if f.len() > 0u64 && f != "0" { return true }
+    let cf = std.sys.Env.var("CLICOLOR_FORCE") ?? ""
+    cf.len() > 0u64 && cf != "0"
+}
+
+priv const AGENT_ENV_PRESENCE: [str; 12] = [
+    "CLAUDECODE",
+    "CLAUDE_CODE",
+    "OPENCODE",
+    "CODEX_CI",
+    "CODEX_SANDBOX",
+    "CODEX_THREAD_ID",
+    "CURSOR_AGENT",
+    "AIDER_MODEL",
+    "AMP_CURRENT_THREAD_ID",
+    "GEMINI_CLI",
+    "GOOSE_MODE",
+    "WINDSURF_AGENT",
+]
+
+/// Whether the environment belongs to an automated coding agent (explicit `BLOOD_AGENT` or a known
+/// agent harness variable), so pseudo-TTY calls stay plain and compact instead of emitting frames.
+pub fn is_agent_env() -> bool needs { std.sys.Env } {
+    if env_is_truthy("BLOOD_AGENT") { return true }
+    for name in AGENT_ENV_PRESENCE {
+        if env_is_truthy(name) { return true }
+    }
+    let generic = std.sys.Env.var("AGENT") ?? ""
+    generic == "1" || generic == "true" || generic == "TRUE"
+}
+
+/// Whether a CI runner variable (`CI`) is set to a truthy value.
+pub fn is_ci_env() -> bool needs { std.sys.Env } {
+    env_is_truthy("CI")
+}
+
+/// Detect terminal color depth from `COLORTERM` and `TERM` (`Truecolor` -> `C256` -> `C16`).
+pub fn detect_color_depth() -> blood.diag.ColorDepth needs { std.sys.Env } {
+    let ct = std.sys.Env.var("COLORTERM") ?? ""
+    if ct == "truecolor" || ct == "24bit" || ct.contains("truecolor") || ct.contains("24bit") {
+        return blood.diag.ColorDepth.Truecolor
+    }
+    let term = std.sys.Env.var("TERM") ?? ""
+    if term.contains("256color") || term.contains("256colour") {
+        return blood.diag.ColorDepth.C256
+    }
+    if term == "xterm-direct" || term.ends_with("-direct") {
+        return blood.diag.ColorDepth.Truecolor
+    }
+    blood.diag.ColorDepth.C16
+}
+
+/// Detect terminal width for `fd` (preferring `term_winsize`, then `COLUMNS`, then 80), clamped
+/// to Scalpel's layout range `[60, 120]`.
+pub fn detect_terminal_width(fd: i32) -> u64 needs { std.sys.Env, std.os.Libc } {
+    let from_tty: Option<u64> = try {
+        let ws = std.os.term_winsize(fd)?
+        if ws.cols > 0u16 { Option<u64>.Some(ws.cols.to_u64()) } else { Option<u64>.None }
+    } catch {
+        std.os.Errno { .. } => Option<u64>.None
+    }
+    if from_tty is Option.Some(cols) {
+        return blood.diag.clamp_scalpel_width(cols)
+    }
+    if std.sys.Env.var("COLUMNS") is Option.Some(raw) {
+        let trimmed = raw.trim()
+        let parsed: Option<u64> = (try std.num.parse_u64(trimmed)).ok()
+        if parsed is Option.Some(cols) && cols > 0u64 {
+            return blood.diag.clamp_scalpel_width(cols)
+        }
+    }
+    blood.diag.SCALPEL_DEFAULT_WIDTH
+}
+
+/// Resolve the `OutputMode` for a single descriptor `fd` (`1` stdout, `2` stderr).
+/// - `Json` always yields `OutputMode.Json`.
+/// - `Agent` always yields `OutputMode.Agent` (plain, no color, no frames).
+/// - `Compact`, `NO_COLOR` (non-empty), `TERM=dumb`, `CI`, or non-TTY (unless explicit
+///   `--color=always` with `Tty`) yields `OutputMode.Plain`, honoring `FORCE_COLOR` /
+///   `CLICOLOR_FORCE` / `--color=always` for color only without changing format.
+/// - `CLICOLOR=0` in a human TTY keeps Scalpel frames in `ColorDepth.Mono`.
+pub fn resolve_output_mode(choice: std.sys.ColorMode, fmt: blood.diag.RenderFormat, fd: i32) -> OutputMode needs { std.sys.Env, std.sys.Stdio, std.os.Libc } {
+    if fmt is blood.diag.RenderFormat.Json {
+        return OutputMode.Json
+    }
+    if is_agent_env() {
+        return OutputMode.Agent
+    }
+    let no_color = env_is_non_empty("NO_COLOR")
+    let forced = env_is_force_color()
+    let term_dumb = (std.sys.Env.var("TERM") ?? "") == "dumb"
+    let ci = is_ci_env()
+    let clicolor_zero = (std.sys.Env.var("CLICOLOR") ?? "") == "0"
+    let tty = std.sys.Stdio.is_tty(fd)
+    let want_color = choice.is_enabled(fd)
+    let detected = detect_color_depth()
+
+    if no_color || term_dumb || ci || fmt is blood.diag.RenderFormat.Compact {
+        let explicit_or_forced = forced || choice is std.sys.ColorMode.Always
+        let ci_blocks = ci && !explicit_or_forced
+        let plain_color = want_color && !(choice is std.sys.ColorMode.Never) && !no_color && !ci_blocks
+        return OutputMode.Plain { color: plain_color, depth: if plain_color { detected } else { blood.diag.ColorDepth.Mono } }
+    }
+    if !tty {
+        // `FORCE_COLOR` / `CLICOLOR_FORCE` turns color on in a pipe without changing format.
+        // Explicit `--color=always` with `RenderFormat.Tty` opts into Scalpel styling.
+        if choice is std.sys.ColorMode.Always && want_color {
+            let width = detect_terminal_width(fd)
+            return OutputMode.Human { depth: detected, width, motion: false }
+        }
+        let plain_color = forced && want_color
+        return OutputMode.Plain { color: plain_color, depth: if plain_color { detected } else { blood.diag.ColorDepth.Mono } }
+    }
+    let width = detect_terminal_width(fd)
+    let stderr_tty = std.sys.Stdio.is_tty(2i32)
+    let motion = stderr_tty && !ci && !clicolor_zero
+    let depth = if choice is std.sys.ColorMode.Never {
+        blood.diag.ColorDepth.Mono
+    } else if clicolor_zero && !forced && !(choice is std.sys.ColorMode.Always) {
+        blood.diag.ColorDepth.Mono
+    } else if want_color {
+        detected
+    } else {
+        blood.diag.ColorDepth.Mono
+    }
+    OutputMode.Human { depth, width, motion }
+}
+
+// ---- Structured HumanDoc builders for driver commands -----------------------------------------
+
+priv fn qv2_push_load_frame(mut frames: Vec<blood.diag.DiagFrame>, lf: blood.ingest.LocatedFault, delta: blood.ingest.IngestDelta) {
+    let fault = blood.drive_core.Fault.rejected(blood.drive_core.Stage.Load, lf.path, lf.diags)
+    frames.push(blood.diag.build_fault_frame(fault, load_context(delta, lf.path), Map.new<str, blood.diag.DiagSpanContext>()))
+}
+
+/// Build a `HumanDoc` for a `qv2_refusal` load/import fault in `RenderFormat.Tty`, mirroring the
+/// exact folding order of `qv2_import_text`.
+priv fn qv2_build_import_doc(f: ImportFault, delta: blood.ingest.IngestDelta, errors: blood.diag.ErrorLimit) -> Option<blood.diag.HumanDoc> {
+    match f {
+        ImportFault.Rejected(faults) => {
+            let parse_files = Set.new<str>()
+            let blocked: u64 = 0u64
+            for lf in faults {
+                if qv2_is_whole_file_parse(lf) {
+                    let _ = parse_files.insert(lf.path.clone())
+                } else if qv2_is_unbound_only(lf) {
+                    blocked += 1u64
+                }
+            }
+            let frames: Vec<blood.diag.DiagFrame> = []
+            let footer_note = ""
+            if parse_files.len() == 0u64 || blocked == 0u64 {
+                for lf in faults { qv2_push_load_frame(mut frames, lf, delta) }
+            } else {
+                for lf in faults {
+                    if qv2_is_whole_file_parse(lf) { qv2_push_load_frame(mut frames, lf, delta) }
+                }
+                for lf in faults {
+                    if !qv2_is_whole_file_parse(lf) && !qv2_is_unbound_only(lf) { qv2_push_load_frame(mut frames, lf, delta) }
+                }
+                if errors is blood.diag.ErrorLimit.All {
+                    for lf in faults {
+                        if qv2_is_unbound_only(lf) { qv2_push_load_frame(mut frames, lf, delta) }
+                    }
+                }
+                footer_note = qv2_load_fold_note(parse_files.len(), blocked, errors).trim()
+            }
+            if frames.len() == 0u64 { return Option.None }
+            let count = frames.len()
+            Option.Some(blood.diag.HumanDoc.Frames { frames, footer_count: count, footer_note })
+        }
+        ImportFault.Duplicate(name) => {
+            let label = blood.declared_join(name.ns, name.label)
+            let who = "${name.pkg}:$label"
+            Option.Some(blood.diag.HumanDoc.Frames {
+                frames: [blood.diag.DiagFrame {
+                    severity: blood.diag.Severity.Error,
+                    code: "duplicate_definition",
+                    head: "`$who` is claimed twice or against the wrong branch",
+                    end: "blood guide language",
+                }],
+                footer_count: 1u64,
+            })
+        }
+        ImportFault.Malformed(_) | ImportFault.Query(_) => Option.None
+    }
+}
+
+priv fn k2_group_prefix(name: str) -> str {
+    let last_dot: Option<u64> = Option.None
+    for i in 0u64..name.len() {
+        if name.byte(i) == '.' { last_dot = Option.Some(i) }
+    }
+    match last_dot {
+        Option.Some(pos) if pos > 0u64 => name[0u64..pos].clone()
+        _ => "tests"
+    }
+}
+
+priv fn k2_try_parse_compare(detail: str) -> Option<blood.diag.CompareBlock> {
+    if !detail.contains("left:") || !detail.contains("right:") { return Option.None }
+    let l_idx = (try detail.find("left:")).ok() ?? return Option.None
+    let r_idx = (try detail.find_from("right:", l_idx + 5u64)).ok() ?? return Option.None
+    let left_raw = detail[(l_idx + 5u64)..r_idx].trim()
+    let left = if left_raw.ends_with(",") { left_raw[0u64..(left_raw.len() - 1u64)].trim() } else { left_raw }
+    let right_rest = detail[(r_idx + 6u64)..detail.len()]
+    let nl = blood.diag.line_break_from(right_rest, 0u64)
+    let right = right_rest[0u64..nl].trim()
+    if left.len() == 0u64 || right.len() == 0u64 { return Option.None }
+    Option.Some(blood.diag.CompareBlock { left, right })
+}
+
+/// Build a `HumanDoc.TestReceipt` from a typed `K2Receipt` for interactive TTY output.
+/// Returns `Option.None` for `--list` and `--trace` runs so line-per-test and trace streams stay verbatim.
+priv fn k2_build_test_doc(r: K2Receipt, strip: bool) -> Option<blood.diag.HumanDoc> {
+    if r.listing || r.trace { return Option.None }
+    let wide_refusal = k2_wide_refusal()
+    let wide = for n in r.refusals { if n.name == wide_refusal.name && n.why == wide_refusal.why { break true } } else { false }
+
+    let group_index = Map.new<str, u64>()
+    let groups: Vec<blood.diag.TestGroupRow> = []
+    let failures: Vec<blood.diag.DiagFrame> = []
+    let emitted_refusals = Set.new<str>()
+
+    for c in r.choices {
+        if wide && c.observation is Option.None { continue }
+        let ns = k2_group_prefix(c.name)
+        let g_idx: u64 = match group_index.lookup(ns) {
+            Option.Some(idx) => idx
+            Option.None => {
+                let idx = groups.len()
+                let _ = group_index.insert(ns.clone(), idx)
+                groups.push(blood.diag.TestGroupRow { ns, marks: [], passed: 0u64, failed: 0u64, refused: 0u64 })
+                idx
+            }
+        }
+        if c.refusal is Option.Some(why) {
+            let _ = emitted_refusals.insert(c.name.clone())
+            groups[g_idx].marks.push(blood.diag.TestMark.Fail)
+            groups[g_idx].refused += 1u64
+            failures.push(blood.diag.DiagFrame {
+                severity: blood.diag.Severity.Warning,
+                code: "refused",
+                head: c.name.clone(),
+                notes: [why.clone()],
+            })
+            continue
+        }
+        let Option.Some(o) = c.observation else { continue }
+        match o.stop {
+            blood.runner.TestStop.Complete => {
+                groups[g_idx].marks.push(if c.cached { blood.diag.TestMark.Cached } else { blood.diag.TestMark.Pass })
+                groups[g_idx].passed += 1u64
+            }
+            _ => {
+                groups[g_idx].marks.push(blood.diag.TestMark.Fail)
+                groups[g_idx].failed += 1u64
+                let stop_name = match o.stop {
+                    blood.runner.TestStop.Complete => "pass"
+                    blood.runner.TestStop.Failed => "fail"
+                    blood.runner.TestStop.Timeout => "timeout"
+                    blood.runner.TestStop.Crash => "crash"
+                    blood.runner.TestStop.Gap => "gap"
+                    blood.runner.TestStop.Drift => "drift"
+                }
+                let detail = if strip { expect_strip_markers(o.detail) } else { o.detail.clone() }
+                let stderr = if strip { expect_strip_markers(o.stderr) } else { o.stderr.clone() }
+                let cmp = k2_try_parse_compare(detail)
+                let notes: Vec<str> = []
+                if o.cutover is Option.Some(reason) {
+                    notes.push("cutover to ${k2_engine_name(o.engine)}: $reason")
+                }
+                let meta = "$stop_name  cases=${o.ran}  engine=${k2_engine_name(o.engine)}"
+                if o.seed is Option.Some(seed) { meta.push("  seed=$seed") }
+                if o.edges != 0u64 || o.corpus != 0u64 {
+                    meta.push("  corpus=${o.corpus}  edges=${o.edges}  milestones=${o.milestones}")
+                }
+                notes.push(move meta)
+                if detail.len() > 0u64 && cmp is Option.None { notes.push(move detail) }
+                if o.stdout.len() > 0u64 { notes.push("stdout: ${o.stdout.trim()}") }
+                if stderr.len() > 0u64 { notes.push("stderr: ${stderr.trim()}") }
+                if o.original.len() > 0u64 { notes.push("original: ${o.original}") }
+                if o.reduced.len() > 0u64 { notes.push("reduced: ${o.reduced}") }
+                if o.rerun.len() > 0u64 { notes.push("rerun: ${o.rerun}") }
+                if k2_replay_passed(r, c, o) {
+                    let tier = match c.tier { Option.Some(t) => k2_tier_name(t), Option.None => "unknown" }
+                    notes.push("NON-DETERMINISTIC (if code is unchanged): replay witness passed instead of failing (engine=${k2_engine_name(o.engine)} tier=$tier)")
+                }
+                for frame in o.frames {
+                    notes.push("at `${frame.symbol}`")
+                    for local in frame.locals {
+                        if local.value.len() > 0u64 { notes.push("  `${local.name}` = `${local.value}`") }
+                    }
+                }
+                let end = if o.original.len() == 0u64 && o.stop is (blood.runner.TestStop.Failed | blood.runner.TestStop.Timeout | blood.runner.TestStop.Crash) {
+                    let seeded = c.cases > 1u64 || r.source is (K2Input.Seeds | K2Input.Search) || c.tape || c.widths.len() > 0u64 || o.seed is Option.Some(_)
+                    if seeded { "blood test ${blood.runner.sim_shell_arg(c.name)} --seeds 0:64" } else { "" }
+                } else { "" }
+                failures.push(blood.diag.DiagFrame {
+                    severity: blood.diag.Severity.Failed,
+                    code: k2_engine_name(o.engine),
+                    head: c.name.clone(),
+                    cmp,
+                    notes,
+                    end,
+                })
+            }
+        }
+    }
+
+    let notes: Vec<str> = []
+    for ex in r.exclusions { notes.push("skipped ${ex.name}: ${ex.why}") }
+    for rf in r.refusals { if !emitted_refusals.contains(rf.name) { notes.push("refused ${rf.name}: ${rf.why}") } }
+    for en in r.expect_notes { notes.push(en.clone()) }
+    if r.omitted > 0u64 { notes.push("${r.omitted} omitted (use --all-reaching)") }
+
+    let slowest: Vec<blood.diag.TestSlowRow> = []
+    if r.slowest is Option.Some(srows) {
+        for sr in srows {
+            slowest.push(blood.diag.TestSlowRow { name: sr.name.clone(), elapsed_ms: sr.elapsed_ms })
+        }
+    }
+
+    Option.Some(blood.diag.HumanDoc.TestReceipt {
+        groups,
+        failures,
+        passed: r.passed,
+        cached: r.cached,
+        failed: r.failed,
+        skipped: r.skipped,
+        refused: r.refused,
+        omitted: r.omitted,
+        slowest,
+        notes,
+    })
+}
+
+/// Build a `HumanDoc.PkgAuthority` grid from `PkgAuthorityIssue` items (display-only).
+priv fn pkg_build_authority_doc(cmd: str, current_manifest: view str, issues: Vec<PkgAuthorityIssue>) -> blood.diag.HumanDoc {
+    let cap_set = Set.new<str>()
+    let has_ffi = false
+    for it in issues {
+        for c in it.total_caps { let _ = cap_set.insert(blood.drive_core.pkg_cap_word(c)) }
+        for c in it.missing_caps { let _ = cap_set.insert(blood.drive_core.pkg_cap_word(c)) }
+        if it.total_ffi || it.missing_ffi { has_ffi = true }
+    }
+    let caps: Vec<str> = [w.clone() for w in cap_set.items_view()]
+    caps.sort()
+    if has_ffi { caps.push("ffi") }
+
+    let rows: Vec<blood.diag.PkgCapRow> = []
+    let snippets: Vec<blood.diag.PkgGrantSnippet> = []
+    for it in issues {
+        let missing_words = Set.new<str>()
+        for c in it.missing_caps { let _ = missing_words.insert(blood.drive_core.pkg_cap_word(c)) }
+        let total_words = Set.new<str>()
+        for c in it.total_caps { let _ = total_words.insert(blood.drive_core.pkg_cap_word(c)) }
+        let cells: Vec<blood.diag.PkgCapCell> = []
+        for col in caps {
+            if col == "ffi" {
+                if it.missing_ffi { cells.push(blood.diag.PkgCapCell.Missing) }
+                else if it.total_ffi { cells.push(blood.diag.PkgCapCell.Granted) }
+                else { cells.push(blood.diag.PkgCapCell.None) }
+            } else if missing_words.contains(col) {
+                cells.push(blood.diag.PkgCapCell.Missing)
+            } else if total_words.contains(col) {
+                cells.push(blood.diag.PkgCapCell.Granted)
+            } else {
+                cells.push(blood.diag.PkgCapCell.None)
+            }
+        }
+        let status = if it.escalation { "test escalation" } else if it.test_only { "test · unapproved" } else { "unapproved" }
+        rows.push(blood.diag.PkgCapRow { name: it.name.clone(), direct: it.direct, status, cells })
+        if it.snippet.len() > 0u64 {
+            snippets.push(blood.diag.PkgGrantSnippet { text: it.snippet.clone(), flags: it.cli_flags.clone() })
+        }
+    }
+    blood.diag.HumanDoc.PkgAuthority {
+        cmd: cmd.clone(),
+        manifest: current_manifest.to_owned(),
+        caps,
+        rows,
+        snippets,
+    }
+}
+
+/// Build a `HumanDoc.PkgMutate` summary tree from `pkg_cli_render_mutate` inputs (display-only).
+priv fn pkg_build_mutate_doc(
+    cmd: str,
+    dry_run: bool,
+    manifest_changed: bool,
+    lock_changed: bool,
+    dep: str,
+    rendered: str,
+    delta: PkgLockDelta,
+    dep_existed: bool,
+) -> blood.diag.HumanDoc {
+    let unchanged = !manifest_changed && !lock_changed
+    let verb = if cmd == "add" {
+        if !manifest_changed { "reconciled" } else if dep_existed { "updated" } else { "added" }
+    } else if cmd == "remove" {
+        "removed"
+    } else {
+        "updated"
+    }
+    let added: Vec<blood.diag.PkgMutateRow> = [
+        blood.diag.PkgMutateRow { name: a.name.clone(), version: a.version.clone(), rev: pkg_cli_short_rev(a.rev) }
+        for a in delta.added
+    ]
+    let updated: Vec<blood.diag.PkgUpdateRow> = [
+        blood.diag.PkgUpdateRow {
+            name: u.name.clone(),
+            old_version: u.old_version.clone(),
+            new_version: u.new_version.clone(),
+            old_rev: pkg_cli_short_rev(u.old_rev),
+            new_rev: pkg_cli_short_rev(u.new_rev),
+        }
+        for u in delta.updated
+    ]
+    let removed: Vec<blood.diag.PkgMutateRow> = [
+        blood.diag.PkgMutateRow { name: r.name.clone(), version: r.version.clone() }
+        for r in delta.removed
+    ]
+    blood.diag.HumanDoc.PkgMutate {
+        verb,
+        dep: dep.clone(),
+        dry_run,
+        unchanged,
+        manifest_changed,
+        lock_changed,
+        rendered_dep: rendered.clone(),
+        added,
+        updated,
+        removed,
+    }
+}
