@@ -8,6 +8,8 @@
 
 </div>
 
+<!-- launch-video -->
+
 > [!WARNING]
 > **Blood is early pre-alpha and will change a lot, with no backward compatibility before 1.0.**
 > The ownership checker has [known gaps](.github/SECURITY.md#what-blood-does-and-doesnt-protect). The cryptography and TLS are unaudited. **Do not use them in production.**
