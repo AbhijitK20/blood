@@ -26,6 +26,7 @@ priv enum BakedBuild { Record, Buf, Enum { variant: u32 } }
 priv struct BakedFrame {
     key: u64 = 0u64,
     child_depth: u64 = 0u64,
+    view_hops: u64 = 0u64,
     build: BakedBuild = BakedBuild.Record,
     children: Vec<(u32, u32)> = [],
     idx: u64 = 0u64,
@@ -106,33 +107,41 @@ priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: 
     if depth >= EVAL_BAKED_MAX_DEPTH { fail Gap { what: "baked constant recursion limit" } }
     if id.to_u64() >= m.baked.len() { fail Gap { what: "baked node $id" } }
     if eval_baked_leaf(m.baked[id.to_u64()], mut clk)? is .Some(v) { return Option<(Val, u64)>.Some((v, 0u64)) }
-    let key = baked_seen_key(id, ty)
+    let cur_ty = ty
+    let cur_depth = depth
+    while cur_ty.to_u64() < m.types.len() && m.types[cur_ty.to_u64()] is compiler.BirTypeNode.View { elem } {
+        cur_depth += 1u64
+        if cur_depth >= EVAL_BAKED_MAX_DEPTH { fail Gap { what: "baked constant recursion limit" } }
+        cur_ty = elem
+    }
+    let view_hops = cur_depth - depth
+    let key = baked_seen_key(id, cur_ty)
     if visiting.contains(key) { fail Gap { what: "baked constant cycle recursion limit" } }
     if seen.get_cloned(key) is .Some((value, span)) {
-        if span >= EVAL_BAKED_MAX_DEPTH - depth { fail Gap { what: "baked constant recursion limit" } }
-        return Option<(Val, u64)>.Some((value, span))
+        if span >= EVAL_BAKED_MAX_DEPTH - cur_depth { fail Gap { what: "baked constant recursion limit" } }
+        return Option<(Val, u64)>.Some((value, span + view_hops))
     }
     match m.baked[id.to_u64()] {
         compiler.BirConstNode.Tuple { items } => {
-            if ty.to_u64() >= m.types.len() { fail Gap { what: "baked tuple type $ty out of bounds" } }
-            let compiler.BirTypeNode.Tuple { items: ts } = m.types[ty.to_u64()] else { fail Gap { what: "baked tuple type" } }
+            if cur_ty.to_u64() >= m.types.len() { fail Gap { what: "baked tuple type $cur_ty out of bounds" } }
+            let compiler.BirTypeNode.Tuple { items: ts } = m.types[cur_ty.to_u64()] else { fail Gap { what: "baked tuple type" } }
             if ts.len() != items.len() { fail Gap { what: "baked tuple arity" } }
             baked_bill(mut clk, heap_cell_bytes(items.len()))?
             let children: Vec<(u32, u32)> = Vec.with_capacity(items.len())
             for i in 0..items.len() { children.push((items[i], ts[i])) }
             let nchildren = children.len()
             let _ = visiting.insert(key)
-            stack.push(BakedFrame { key, child_depth: depth + 1u64, build: BakedBuild.Record, children, idx: 0u64, max_h: 0u64, vals: Vec.with_capacity(nchildren) })
+            stack.push(BakedFrame { key, child_depth: cur_depth + 1u64, view_hops, build: BakedBuild.Record, children, idx: 0u64, max_h: 0u64, vals: Vec.with_capacity(nchildren) })
             Option<(Val, u64)>.None
         }
         compiler.BirConstNode.Array { items } => {
-            if ty.to_u64() >= m.types.len() { fail Gap { what: "baked sequence type $ty out of bounds" } }
-            match m.types[ty.to_u64()] {
+            if cur_ty.to_u64() >= m.types.len() { fail Gap { what: "baked sequence type $cur_ty out of bounds" } }
+            match m.types[cur_ty.to_u64()] {
                 compiler.BirTypeNode.Simd { lane, width } => {
                     let n = items.len()
                     if n != width.to_u64() { fail Gap { what: "baked simd lane count" } }
                     if n > SEQ_MAX_ITEMS { fail Gap { what: "baked sequence materialization limit" } }
-                    if n > 0u64 && depth + 1u64 >= EVAL_BAKED_MAX_DEPTH { fail Gap { what: "baked constant recursion limit" } }
+                    if n > 0u64 && cur_depth + 1u64 >= EVAL_BAKED_MAX_DEPTH { fail Gap { what: "baked constant recursion limit" } }
                     baked_bill(mut clk, heap_cell_bytes(n))?
                     let values: Vec<Val> = Vec.with_capacity(n)
                     for item in items {
@@ -149,7 +158,7 @@ priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: 
                     let v = heap_put_move(mut h, move Cell.Record { fields: values })
                     let span: u64 = if n > 0u64 { 1u64 } else { 0u64 }
                     seen.insert(key, (v.clone(), span))
-                    Option<(Val, u64)>.Some((v, span))
+                    Option<(Val, u64)>.Some((v, span + view_hops))
                 }
                 compiler.BirTypeNode.Array { elem, len } => {
                     if items.len() != len.to_u64() { fail Gap { what: "baked array length" } }
@@ -160,7 +169,7 @@ priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: 
                     for item in items { children.push((item, elem)) }
                     let nchildren = children.len()
                     let _ = visiting.insert(key)
-                    stack.push(BakedFrame { key, child_depth: depth + 1u64, build: BakedBuild.Record, children, idx: 0u64, max_h: 0u64, vals: Vec.with_capacity(nchildren) })
+                    stack.push(BakedFrame { key, child_depth: cur_depth + 1u64, view_hops, build: BakedBuild.Record, children, idx: 0u64, max_h: 0u64, vals: Vec.with_capacity(nchildren) })
                     Option<(Val, u64)>.None
                 }
                 compiler.BirTypeNode.Buf { elem } | compiler.BirTypeNode.Slice { elem } => {
@@ -169,7 +178,7 @@ priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: 
                     let n = items.len()
                     if is_bytes {
                         if n > SEQ_MAX_BYTES { fail Gap { what: "baked byte sequence materialization limit" } }
-                        if n > 0u64 && depth + 1u64 >= EVAL_BAKED_MAX_DEPTH { fail Gap { what: "baked constant recursion limit" } }
+                        if n > 0u64 && cur_depth + 1u64 >= EVAL_BAKED_MAX_DEPTH { fail Gap { what: "baked constant recursion limit" } }
                         baked_bill(mut clk, seq_cap_add(16, n))?
                         let bytes: Vec<u8> = Vec.with_capacity(n)
                         for item in items {
@@ -183,7 +192,7 @@ priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: 
                         let v = heap_put_move(mut h, move Cell.Bytes { bytes })
                         let span: u64 = if n > 0u64 { 1u64 } else { 0u64 }
                         seen.insert(key, (v.clone(), span))
-                        Option<(Val, u64)>.Some((v, span))
+                        Option<(Val, u64)>.Some((v, span + view_hops))
                     } else {
                         if n > SEQ_MAX_ITEMS { fail Gap { what: "baked sequence materialization limit" } }
                         baked_bill(mut clk, heap_cell_bytes(n))?
@@ -191,7 +200,7 @@ priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: 
                         for item in items { children.push((item, elem)) }
                         let nchildren = children.len()
                         let _ = visiting.insert(key)
-                        stack.push(BakedFrame { key, child_depth: depth + 1u64, build: BakedBuild.Buf, children, idx: 0u64, max_h: 0u64, vals: Vec.with_capacity(nchildren) })
+                        stack.push(BakedFrame { key, child_depth: cur_depth + 1u64, view_hops, build: BakedBuild.Buf, children, idx: 0u64, max_h: 0u64, vals: Vec.with_capacity(nchildren) })
                         Option<(Val, u64)>.None
                     }
                 }
@@ -199,8 +208,8 @@ priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: 
             }
         }
         compiler.BirConstNode.Struct { def, fields } => {
-            if ty.to_u64() >= m.types.len() { fail Gap { what: "baked struct type $ty out of bounds" } }
-            let compiler.BirTypeNode.Struct { def: td } = m.types[ty.to_u64()] else { fail Gap { what: "baked struct type" } }
+            if cur_ty.to_u64() >= m.types.len() { fail Gap { what: "baked struct type $cur_ty out of bounds" } }
+            let compiler.BirTypeNode.Struct { def: td } = m.types[cur_ty.to_u64()] else { fail Gap { what: "baked struct type" } }
             if td != def { fail Gap { what: "baked struct def mismatch" } }
             let k = compiler.struct_at(m, def) ?? fail Gap { what: "baked struct $def" }
             let s = m.structs[k.to_u64()]
@@ -209,12 +218,12 @@ priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: 
             let children = baked_fields_children(s.fields, fields, mut clk)?
             let nchildren = children.len()
             let _ = visiting.insert(key)
-            stack.push(BakedFrame { key, child_depth: depth + 1u64, build: BakedBuild.Record, children, idx: 0u64, max_h: 0u64, vals: Vec.with_capacity(nchildren) })
+            stack.push(BakedFrame { key, child_depth: cur_depth + 1u64, view_hops, build: BakedBuild.Record, children, idx: 0u64, max_h: 0u64, vals: Vec.with_capacity(nchildren) })
             Option<(Val, u64)>.None
         }
         compiler.BirConstNode.Enum { def, variant, fields } => {
-            if ty.to_u64() >= m.types.len() { fail Gap { what: "baked enum type $ty out of bounds" } }
-            let compiler.BirTypeNode.Enum { def: td } = m.types[ty.to_u64()] else { fail Gap { what: "baked enum type" } }
+            if cur_ty.to_u64() >= m.types.len() { fail Gap { what: "baked enum type $cur_ty out of bounds" } }
+            let compiler.BirTypeNode.Enum { def: td } = m.types[cur_ty.to_u64()] else { fail Gap { what: "baked enum type" } }
             if td != def { fail Gap { what: "baked enum def mismatch" } }
             let k = compiler.enum_at(m, def) ?? fail Gap { what: "baked enum $def" }
             let vs = m.enums[k.to_u64()].variants
@@ -222,7 +231,7 @@ priv fn baked_enter(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h: 
             let children = baked_fields_children(vs[idx].fields, fields, mut clk)?
             let nchildren = children.len()
             let _ = visiting.insert(key)
-            stack.push(BakedFrame { key, child_depth: depth + 1u64, build: BakedBuild.Enum { variant: idx.to_u32() }, children, idx: 0u64, max_h: 0u64, vals: Vec.with_capacity(nchildren) })
+            stack.push(BakedFrame { key, child_depth: cur_depth + 1u64, view_hops, build: BakedBuild.Enum { variant: idx.to_u32() }, children, idx: 0u64, max_h: 0u64, vals: Vec.with_capacity(nchildren) })
             Option<(Val, u64)>.None
         }
         _ => fail Gap { what: "baked summary" }
@@ -247,7 +256,7 @@ priv fn eval_baked_at(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h
             if res is Option.Some((cv, ch)) { baked_feed(mut stack, move cv, ch) }
         } else {
             let popped = stack.pop() ?? break
-            let BakedFrame { key: fkey, child_depth: _, build: fbuild, children: _, idx: _, max_h: fmax, vals: fvals } = move popped
+            let BakedFrame { key: fkey, child_depth: _, view_hops: fvh, build: fbuild, children: _, idx: _, max_h: fmax, vals: fvals } = move popped
             let v = match fbuild {
                 BakedBuild.Record => heap_put_move(mut h, move Cell.Record { fields: fvals })
                 BakedBuild.Buf => heap_put_move(mut h, move Cell.Buf { items: fvals })
@@ -255,9 +264,10 @@ priv fn eval_baked_at(m: compiler.BirModule, id: u32, ty: u32, depth: u64, mut h
             }
             let _ = visiting.remove(fkey)
             seen.insert(fkey, (v.clone(), fmax))
+            let total_span = fmax + fvh
             if stack.len() > 0u64 {
-                baked_feed(mut stack, move v, fmax)
-            } else { return (v, fmax) }
+                baked_feed(mut stack, move v, total_span)
+            } else { return (v, total_span) }
         }
     }
     fail Gap { what: "baked summary" }
