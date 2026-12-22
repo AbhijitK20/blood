@@ -81,7 +81,7 @@ test "landmine SleepInTest accepts Clock.Fixed and Clock.Test and rejects unrela
     let pre = "namespace std.sys; fn sleep(ns: u64) { () } service Clock { fn sleep(ns: u64); } layer std.sys.Clock.Fixed: Clock { fn sleep(ns: u64) { () } } layer std.sys.Clock.Test: Clock { fn sleep(ns: u64) { () } } layer std.sys.FakeClock.Test: Clock { fn sleep(ns: u64) { () } } layer std.sys.Other.Test: Clock { fn sleep(ns: u64) { () } } layer Test: Clock { fn sleep(ns: u64) { () } } layer Fixed: Clock { fn sleep(ns: u64) { () } } layer OtherLayer(x: u64): Clock { fn sleep(ns: u64) { () } } "
     let bare = lint(snippet_parsed_subject("${pre}test \"t\" { sleep(5); assert true }", 9)?, LintConfig.empty())
     assert LintReport.count_rule(bare, RuleId.SleepInTest) == 1
-    assert bare.findings[0].suggestion == Option.Some("provide `std.sys.Clock.Fixed` or `std.sys.Clock.Test`, or wait on the event itself")
+    assert bare.findings[0].suggestion == Option.Some("provide `std.sys.Clock.Fixed`, `std.sys.Clock.Test`, or `std.tasks.Tasks.Deterministic`, or wait on the event itself")
     assert landmine_parsed_count("${pre}test \"t\" { provide { std.sys.Clock.Fixed } { sleep(5) }; assert true }", 9, RuleId.SleepInTest)? == 0
     assert landmine_parsed_count("${pre}test \"t\" { provide { std.sys.Clock.Test } { sleep(5) }; assert true }", 9, RuleId.SleepInTest)? == 0
     assert landmine_parsed_count("${pre}test \"t\" { provide { Clock.Fixed } { sleep(5) }; assert true }", 9, RuleId.SleepInTest)? == 0
@@ -92,6 +92,25 @@ test "landmine SleepInTest accepts Clock.Fixed and Clock.Test and rejects unrela
     assert landmine_parsed_count("${pre}test \"t\" { provide { Test } { sleep(5) }; assert true }", 9, RuleId.SleepInTest)? == 1
     assert landmine_parsed_count("${pre}test \"t\" { provide { Fixed } { sleep(5) }; assert true }", 9, RuleId.SleepInTest)? == 1
     assert landmine_parsed_count("${pre}test \"t\" { provide { OtherLayer(std.sys.Clock.Test) } { sleep(5) }; assert true }", 9, RuleId.SleepInTest)? == 1
+}
+
+test "landmine SleepInTest accepts Tasks.Deterministic and still flags PoolTasks and unrelated Deterministic layers" {
+    let pre = "namespace std.tasks; pub fn sleep(ns: u64) { () } pub service Tasks { fn fork(ns: u64); } pub layer std.tasks.Tasks.Deterministic: Tasks { fn fork(ns: u64) { () } } pub layer PoolTasks: Tasks { fn fork(ns: u64) { () } } pub layer std.tasks.FakeTasks.Deterministic: Tasks { fn fork(ns: u64) { () } } pub layer std.tasks.Other.Deterministic: Tasks { fn fork(ns: u64) { () } } pub layer Deterministic: Tasks { fn fork(ns: u64) { () } } pub layer OtherLayer(x: u64): Tasks { fn fork(ns: u64) { () } } "
+    assert landmine_parsed_count("${pre}test \"t\" { provide { std.tasks.Tasks.Deterministic } { sleep(5) }; assert true }", 8, RuleId.SleepInTest)? == 0
+    assert landmine_parsed_count("${pre}test \"t\" { provide { Tasks.Deterministic } { sleep(5) }; assert true }", 8, RuleId.SleepInTest)? == 0
+    assert landmine_parsed_count("${pre}test \"t\" { provide { std.tasks.Tasks = std.tasks.Tasks.Deterministic } { sleep(5) }; assert true }", 8, RuleId.SleepInTest)? == 0
+    assert landmine_parsed_count("${pre}test \"t\" { provide { Tasks = Tasks.Deterministic } { sleep(5) }; assert true }", 8, RuleId.SleepInTest)? == 0
+    assert landmine_parsed_count("${pre}test \"t\" provide { std.tasks.Tasks.Deterministic } { sleep(5); assert true }", 8, RuleId.SleepInTest)? == 0
+    assert landmine_parsed_count("${pre}namespace repro; test \"t\" { provide { std.tasks.Tasks.Deterministic } { let s = race { { std.tasks.sleep(60); \"primary\" }, { std.tasks.sleep(30); \"replica\" } }; assert s == \"replica\" } }", 8, RuleId.SleepInTest)? == 0
+    assert landmine_parsed_count("${pre}namespace repro; test \"t\" { std.tasks.sleep(5); assert true }", 8, RuleId.SleepInTest)? == 1
+    assert landmine_parsed_count("${pre}namespace repro; test \"t\" { provide { std.tasks.PoolTasks } { std.tasks.sleep(5) }; assert true }", 8, RuleId.SleepInTest)? == 1
+    assert landmine_parsed_count("${pre}namespace repro; test \"t\" { provide { std.tasks.Tasks = std.tasks.PoolTasks } { std.tasks.sleep(5) }; assert true }", 8, RuleId.SleepInTest)? == 1
+    assert landmine_parsed_count("${pre}test \"t\" { provide { PoolTasks } { sleep(5) }; assert true }", 8, RuleId.SleepInTest)? == 1
+    assert landmine_parsed_count("${pre}test \"t\" { provide { Tasks = PoolTasks } { sleep(5) }; assert true }", 8, RuleId.SleepInTest)? == 1
+    assert landmine_parsed_count("${pre}test \"t\" { provide { FakeTasks.Deterministic } { sleep(5) }; assert true }", 8, RuleId.SleepInTest)? == 1
+    assert landmine_parsed_count("${pre}test \"t\" { provide { Other.Deterministic } { sleep(5) }; assert true }", 8, RuleId.SleepInTest)? == 1
+    assert landmine_parsed_count("${pre}test \"t\" { provide { Deterministic } { sleep(5) }; assert true }", 8, RuleId.SleepInTest)? == 1
+    assert landmine_parsed_count("${pre}test \"t\" { provide { OtherLayer(std.tasks.Tasks.Deterministic) } { sleep(5) }; assert true }", 8, RuleId.SleepInTest)? == 1
 }
 
 test "landmine ConditionalAssert flags a check only inside errdefer and trusts defer or body checks" {

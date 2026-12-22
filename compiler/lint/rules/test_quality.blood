@@ -1613,7 +1613,8 @@ priv fn ft_path_ends_with_pair(name: str, pair: str) -> bool {
     (off == 0 || name.byte(off - 1) == '.') && str_eq_at(name, off, pair)
 }
 
-/// Whether `slot` names a layer whose sleeps return at once: `Clock.Fixed`, `Clock.Test`, or `FixedClock`.
+/// Whether `slot` names a layer whose sleeps are virtual or return at once: `Clock.Fixed`,
+/// `Clock.Test`, `FixedClock`, or `Tasks.Deterministic`.
 priv fn ft_fake_sleep_leaf(subject: LintSubject, slot: std.meta.Def) -> bool {
     let Option.Some { value: at } = slot_name_idx(subject, slot) else { return false }
     let Option.Some { value: pres } = subject.presentation else { return false }
@@ -1621,16 +1622,17 @@ priv fn ft_fake_sleep_leaf(subject: LintSubject, slot: std.meta.Def) -> bool {
     leaf_eq(name, "FixedClock")
         || ft_path_ends_with_pair(name, "Clock.Fixed")
         || ft_path_ends_with_pair(name, "Clock.Test")
+        || ft_path_ends_with_pair(name, "Tasks.Deterministic")
 }
 
-/// Whether `services` in a `Provide` node names a fake clock whose sleeps return at once.
+/// Whether `services` in a `Provide` node names a fake-clock or virtual-time layer.
 priv fn ft_any_nosleep_slot(subject: LintSubject, slots: Vec<std.meta.Def>) -> bool {
     for slot: std.meta.Def in slots {
         if ft_fake_sleep_leaf(subject, slot) { break true }
     } else { false }
 }
 
-/// Whether a `ProvideItems` list wires a fake clock whose sleeps return at once.
+/// Whether a `ProvideItems` list wires a fake-clock or virtual-time layer.
 priv fn ft_items_provide_nosleep(subject: LintSubject, items: Vec<std.meta.ProvideItem>) -> bool {
     for item: std.meta.ProvideItem in items {
         let hit = match item {
@@ -1643,7 +1645,7 @@ priv fn ft_items_provide_nosleep(subject: LintSubject, items: Vec<std.meta.Provi
     } else { false }
 }
 
-/// Whether a provider expression is a bare fake-clock reference or a direct call.
+/// Whether a provider expression is a bare fake-sleep layer reference or a direct call.
 priv fn ft_def_is_nosleep(subject: LintSubject, e: std.meta.Expr) -> bool {
     if e.id >= subject.def.exprs.len() { return false }
     match subject.def.exprs[e.id] {
@@ -1708,7 +1710,7 @@ priv fn check_fake_test(subject: LintSubject, body: std.meta.Expr, allowed_mask:
                 subject.def_name,
                 blood.Site.Expr { id: site },
                 "test `${subject.label()}` really sleeps: it is slow, and whatever it waits for can still be late",
-                "provide `std.sys.Clock.Fixed` or `std.sys.Clock.Test`, or wait on the event itself",
+                "provide `std.sys.Clock.Fixed`, `std.sys.Clock.Test`, or `std.tasks.Tasks.Deterministic`, or wait on the event itself",
             )
         }
     }
