@@ -10,7 +10,7 @@ program: no MinGW, no POSIX layer, no C shims.
 | Windows on ARM64 | Cross-compiles and passes the ABI checks. Never run on real hardware. |
 
 If the [latest release](https://github.com/anomalyco/blood/releases/latest) has a `windows-x86_64.zip`,
-[install that](#install-it). `v0.0.19` doesn't, so for now you build Blood yourself.
+[install that](#install-it). Otherwise, build Blood yourself.
 
 ## What you need
 
