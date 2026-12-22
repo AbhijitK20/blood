@@ -917,3 +917,50 @@ test "R13.5: cross-PR held-entry copy, mut-return, and callee summary shapes" {
         Option.None => assert false,
     }
 }
+
+test "R13.6: catch-all folded fields keep descendant slice, Held, and BufSliceMut paths" {
+    let ro = "const RO: [u64] = [1u64, 2u64]\n"
+    let held = "struct Held { xs: [u64] }\n"
+    let fs = ""
+    for i in 0..256 { fs.push("f${i}: other, ") }
+    let big = p0_wide("struct Big", 256, "s: [u64]")
+    let relay_field = "fn relay_field(mut h: Held, mut other: [u64]) { let b: Big = Big { ${fs}s: h.xs }\n b.s[0] = 99u64 }\n"
+    assert p0("${P0_W}${ro}${held}${big}${relay_field}fn bad(mut other: [u64]) { let h: Held = Held { xs: RO }\n relay_field(mut h, mut other) }", ".bad")? == "cannot_mutate_immutable_borrow"
+    assert p0("${P0_W}${held}${big}${relay_field}fn ok(mut items: [u64], mut other: [u64]) { let h: Held = Held { xs: items }\n relay_field(mut h, mut other) }", ".ok")? == "accepted"
+    let bigt = p0_wide("struct BigT<T>", 256, "s: T")
+    let relay_held = "fn relay_held<T: std.Copy>(f: fn(mut T) -> (), mut a: [T; 1], mut other: [u64]) { let b: BigT<T> = BigT { ${fs}s: a[0] }\n f(mut b.s) }\n"
+    assert p0("${P0_W}${ro}${bigt}${relay_held}fn bad(f: fn(mut [u64]) -> (), mut other: [u64]) { let a: [[u64]; 1] = [RO]\n relay_held<[u64]>(f, mut a, mut other) }", ".bad")? == "cannot_mutate_immutable_borrow"
+    assert p0("${P0_W}${bigt}${relay_held}fn ok(f: fn(mut [u64]) -> (), mut items: [u64], mut other: [u64]) { let a: [[u64]; 1] = [items]\n relay_held<[u64]>(f, mut a, mut other) }", ".ok")? == "accepted"
+    let w = p0_wide("@derive(Copy) struct W", 256, "s: [u64]")
+    let relay_s = "fn relay_s(mut w: W, move s: [u64]) { let y = w\n y.s = s\n y.s[0] = 1u64 }\n"
+    assert p0("${P0_W}${ro}${w}${relay_s}fn bad(mut w: W) { relay_s(mut w, move RO) }", ".bad")? == "cannot_mutate_immutable_borrow"
+    let ps = compile_probe_closed("${STRICT_STD}${P0_STD}${P0_W}${ro}${w}${relay_s}fn probe(mut w: W, move s: [u64]) { relay_s(mut w, move s) }", ".probe")?
+    let slot: u16 = for op in ps.cfg.ops.rows {
+        if op is blood.cfg.Op.Call { callee: blood.Callee.Slot { slot }, .. } { break slot }
+    } else { 0xffffu16 }
+    let want_e: Vec<blood.PathStep> = [blood.PathStep.Element]
+    match ps.callees[slot.to_u64()] {
+        Option.Some { value: sig } => {
+            assert sig.changes[1].any(|row| row.steps == want_e)
+            assert !sig.changes[1].any(|row| row.steps.contains(blood.PathStep.Field { index: 256 }))
+        }
+        Option.None => assert false,
+    }
+    let bigb = p0_wide("struct BigB", 256, "v: std.Vec<u64>, s: [u64]")
+    let sub_ok = "fn sub_ok(mut other: [u64], move v: std.Vec<u64>) { let b: BigB = BigB { ${fs}v, s: other }\n b.s = std.buf.slice_mut<u64>(mut b.v.items, 0u64, 1u64)\n b.s[0] = 1u64 }\n"
+    assert p0("${P0_W}${ro}${bigb}${sub_ok}", ".sub_ok")? == "live_view"
+    let mo = "struct SlOwn { v: std.Vec<u64>, a: [u64; 1], c: || -> u64 }\nstruct MixOwn { x: std.Vec<u64>, b: SlOwn }\nfn poke_a(mut m: MixOwn) { let m2 = m\n m2.b.a[0] = 7u64 }\n"
+    let pm = compile_probe_closed("${STRICT_STD}${P0_STD}${P0_W}${mo}fn probe(mut m: MixOwn) { poke_a(mut m) }", ".probe")?
+    let mslot: u16 = for op in pm.cfg.ops.rows {
+        if op is blood.cfg.Op.Call { callee: blood.Callee.Slot { slot }, .. } { break slot }
+    } else { 0xffffu16 }
+    let want_a: Vec<blood.PathStep> = [blood.PathStep.Field { index: 1 }, blood.PathStep.Field { index: 1 }, blood.PathStep.Element]
+    let bad_a: Vec<blood.PathStep> = [blood.PathStep.Field { index: 1 }, blood.PathStep.Element]
+    match pm.callees[mslot.to_u64()] {
+        Option.Some { value: sig } => {
+            assert sig.changes[0].any(|row| row.steps == want_a)
+            assert !sig.changes[0].any(|row| row.steps == bad_a)
+        }
+        Option.None => assert false,
+    }
+}
