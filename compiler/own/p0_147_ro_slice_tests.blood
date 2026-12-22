@@ -935,6 +935,7 @@ test "R13.6: catch-all and recursive folded fields keep descendant write paths" 
     let relay_s = "fn relay_s(mut w: W, move s: [u64]) { let y = w\n y.s = s\n y.s[0] = 1u64 }\n"
     assert p0("${ro}${w}${relay_s}fn bad(mut w: W) { relay_s(mut w, move RO) }", ".bad")? == "cannot_mutate_immutable_borrow"
     let ps = compile_probe_closed("${STRICT_STD}${P0_STD}${ro}${w}${relay_s}fn probe(mut w: W, move s: [u64]) { relay_s(mut w, move s) }", ".probe")?
+    assert ps.verdict == "accepted"
     let slot: u16 = for op in ps.cfg.ops.rows {
         if op is blood.cfg.Op.Call { callee: blood.Callee.Slot { slot }, .. } { break slot }
     } else { 0xffffu16 }
@@ -951,6 +952,7 @@ test "R13.6: catch-all and recursive folded fields keep descendant write paths" 
     assert p0("${bigb}${sub_live}", ".sub_live")? == "live_view" // Guards against self-lender cycle exhaustion (unsupported:budget).
     let mo = "struct SlOwn { v: std.Vec<u64>, a: [u64; 1], c: || -> u64 }\nstruct MixOwn { x: std.Vec<u64>, b: SlOwn }\nfn poke_a(mut m: MixOwn) { let m2 = m\n m2.b.a[0] = 7u64 }\n"
     let pm = compile_probe_closed("${STRICT_STD}${P0_STD}${mo}fn probe(mut m: MixOwn) { poke_a(mut m) }", ".probe")?
+    assert pm.verdict == "accepted"
     let mslot: u16 = for op in pm.cfg.ops.rows {
         if op is blood.cfg.Op.Call { callee: blood.Callee.Slot { slot }, .. } { break slot }
     } else { 0xffffu16 }
@@ -968,14 +970,14 @@ test "R13.6: catch-all and recursive folded fields keep descendant write paths" 
     assert pr.verdict == "accepted"
     let dr = build_body_domains_with(pr.cfg, pr.env, pr.callees)?
     let _ = build_callee_oracle(pr.cfg, pr.env, mut dr, pr.callees, .None, [])?
-    let (a_r, s_r, w_r) = (flow_root(dr, blood.cfg.Root.Local { local: blood.Ordinal.of(0) }) ?? blood.Ordinal.of(0), flow_root(dr, blood.cfg.Root.Local { local: blood.Ordinal.of(1) }) ?? blood.Ordinal.of(0), flow_root(dr, blood.cfg.Root.Local { local: blood.Ordinal.of(5) }) ?? blood.Ordinal.of(0))
-    let wrp = flow_child(dr, w_r, blood.PathStep.Field { index: 0 }) ?? blood.Ordinal.of(0)
-    let c1p = flow_child(dr, wrp, blood.PathStep.VariantField { variant: 1, index: 1 }) ?? blood.Ordinal.of(0)
-    let c0p = flow_child(dr, c1p, blood.PathStep.VariantField { variant: 1, index: 0 }) ?? blood.Ordinal.of(0)
-    assert blood.Ordinal.index(w_r) != 0 && blood.Ordinal.index(wrp) != 0 && blood.Ordinal.index(c0p) != 0 && !dr.catch_all_roots.contains(w_r) && path_handle(dr, wrp) == HandleKind.Storage && dr.path_view_slot[blood.Ordinal.index(c0p)] is Option.None
+    let (a_r, s_r, w_r) = (flow_root(dr, blood.cfg.Root.Local { local: blood.Ordinal.of(0) }) ?? fail NotFound {}, flow_root(dr, blood.cfg.Root.Local { local: blood.Ordinal.of(1) }) ?? fail NotFound {}, flow_root(dr, blood.cfg.Root.Local { local: blood.Ordinal.of(5) }) ?? fail NotFound {})
+    let wrp = flow_child(dr, w_r, blood.PathStep.Field { index: 0 }) ?? fail NotFound {}
+    let c1p = flow_child(dr, wrp, blood.PathStep.VariantField { variant: 1, index: 1 }) ?? fail NotFound {}
+    let c0p = flow_child(dr, c1p, blood.PathStep.VariantField { variant: 1, index: 0 }) ?? fail NotFound {}
+    assert !dr.catch_all_roots.contains(w_r) && path_handle(dr, wrp) == HandleKind.Storage && dr.path_view_slot[blood.Ordinal.index(c0p)] is Option.None
     match dr.path_view_slot[blood.Ordinal.index(wrp)] {
         Option.Some { value: wr_vs } => {
-            assert flow_read_write_slot(pr.cfg, pr.env, dr, c0p) == wrp
+            assert flow_read_write_slot(dr, c0p) == wrp
             let loans = LoanTable { metas: [], lender_pool: [], parent_words: [], entry_param_loans: [], use_loan: [], read_loan: [] }
             let pt = blood.cfg.Point.BlockEntry { block: blood.Ordinal.of(0) }
             let lh = blood.Ordinal.index(flow_mint(mut loans, Option<blood.cfg.PlaceId>.None, [], blood.LoanKind.View, blood.Ordinal.of(0), pt, LoanSource.External { origin: blood.OriginSource.Held { input: 0u32, steps: [blood.PathStep.Element] } }, LoanRole.Entry))

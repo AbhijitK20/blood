@@ -512,7 +512,7 @@ priv fn flow_note_write_at_into(ctx: FlowWriteCtx, site: u32, base: OwnPathId, e
             let through = !at_end && (steps[from] is blood.PathStep.Element || steps[from] is blood.PathStep.Deref)
             let is_storage = !through && path_handle(ctx.d, level) == HandleKind.Storage
             if through || (is_storage && !saw_storage) {
-                let slot = flow_read_write_slot(ctx.g, ctx.env, ctx.d, level)
+                let slot = flow_read_write_slot(ctx.d, level)
                 let bits = flow_path_words(ctx.d, ctx.cur.origins, slot, false)
                 if bits.any(|x| x != 0) {
                     if through || (target is WriteTarget.WholePlaceMut) || !at_end {
@@ -539,7 +539,7 @@ priv fn flow_note_write_at_into(ctx: FlowWriteCtx, site: u32, base: OwnPathId, e
         let at = Option<OwnPathId>.Some(holder)
         while at is Option.Some(level) {
             if path_is_scope_frame(ctx.d, level) { break }
-            let slot = flow_read_write_slot(ctx.g, ctx.env, ctx.d, level)
+            let slot = flow_read_write_slot(ctx.d, level)
             let bits = flow_path_words(ctx.d, ctx.cur.origins, slot, false)
             if !bits.any(|x| x != 0) { at = ctx.d.tree.paths[blood.Ordinal.index(level)].up; continue }
             if ctx.d.tree.paths[blood.Ordinal.index(level)].steps.len() > steps.len() { break }
@@ -944,32 +944,14 @@ priv fn flow_read_collapsed_slot(d: BodyDomains, root: OwnPathId, steps: Vec<blo
     last
 }
 /// Returns the slot to read for `level` during write-origin walks: matches `flow_read_path`,
-/// except a non-collapsed (`< 2` `Element`s) slotless path is not folded upward into a non-cut,
-/// non-element closure-own aggregate `Storage` slot emitted by an uncut `collect_view_paths`
-/// walk (such as `w2.b.a` -> `w2.b` in `R16`), so the enclosing loop visits that ancestor at its
-/// own depth instead of stripping `.a` while cut, recursive, and `extra_view_paths` slots stay
-/// folded.
-priv fn flow_read_write_slot(g: blood.cfg.Cfg, env: blood.Sigs, d: BodyDomains, level: OwnPathId) -> OwnPathId {
+/// except a slotless path is not folded upward into an uncut, non-root, non-element closure-own
+/// aggregate `Storage` slot recorded in `d.uncut_cl_own_slots` (such as `w2.b.a` -> `w2.b` in
+/// `R16`), so the enclosing loop visits that ancestor at its own depth instead of stripping `.a`
+/// while collapsed, cut, recursive, opaque scope-origin, and `extra_view_paths` slots stay folded.
+priv fn flow_read_write_slot(d: BodyDomains, level: OwnPathId) -> OwnPathId {
     let slot = flow_read_path(d, level)
-    let sx = blood.Ordinal.index(slot)
-    if slot == level || flow_elem_count(d, level) >= 2 || flow_path_is_cut(d, slot) || d.tree.paths[sx].has_element {
-        return slot
+    if slot != level && d.uncut_cl_own_slots.len() > 0 && d.uncut_cl_own_slots.contains(slot) {
+        return level
     }
-    let Option.Some { value: root_ty } = flow_root_ty(g, d.tree.paths[sx].root) else { return slot }
-    let ri = blood.Ordinal.index(root_ty)
-    if ri >= d.type_own.len() || ri >= g.types.nodes.len() { return slot }
-    let rown = d.type_own[ri]
-    if rown.kind_refused is Option.Some || !rown.has_closure || !own_may_hold_view(rown) || !is_closure_own_root(rown) {
-        return slot
-    }
-    let ssteps = d.tree.paths[sx].steps
-    if ssteps.len() == 0 || path_handle(d, slot) != HandleKind.Storage { return slot }
-    let memo = type_memo_new()
-    let (vpaths, cut) = collect_view_paths(g.header.hash, g.types, env, d.type_own, mut memo, root_ty)
-    if cut || vpaths.len() >= MAX_VIEW_PATHS || !vpaths.contains(ssteps) { return slot }
-    let Option.Some { value: skey } = own_project_key(g.header.hash, g.types, env, mut memo, root_ty, ssteps) else { return slot }
-    if !key_closure_own_root(g.header.hash, g.types, env, mut memo, skey.home, skey.ty) { return slot }
-    let Option.Some { value: base } = own_unwrap_refined(g.header.hash, g.types, env, mut memo, skey) else { return slot }
-    let node = try { tm_node(g.header.hash, g.types, env, 0, memo, base.home, base.ty)? } catch { blood.Unsupported { .. } => return slot }
-    if node is blood.TyNode.Named | blood.TyNode.Tuple | blood.TyNode.Variant { level } else { slot }
+    slot
 }
