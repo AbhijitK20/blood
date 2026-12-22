@@ -486,6 +486,7 @@ pub service Tasks {
 }
 /// This thread's (in the VM, this fiber's) dynamic cancellation chain. Never a provider
 /// or a frame: a helper can inherit cancellation but cannot close or fork on its caller.
+@inline
 pub fn std.rt.exchange_scope(next: Option<CancelToken>) -> CancelToken {
     let previous = make_cancel_token(std.rt.task_tls_read(std.rt.TLS_CANCEL_CELL), std.rt.task_tls_read(std.rt.TLS_CANCEL_HUB))
     if next is .Some(tok) {

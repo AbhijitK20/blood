@@ -479,10 +479,12 @@ pub fn tls_set_buf_head_attach(k: u64, val: u64) {
 
 /// VM fibers have typed TLS blocks, not native byte-addressable memory. Relaxed
 /// atomics read and write the identical word representation on both engines.
+@inline(always)
 pub fn task_tls_read(off: u64) -> u64 {
     atomic_load_at<u64>(rt_tls_addr<RtTls>() + off, std.sync.Ordering.Relaxed)
 }
 
+@inline(always)
 pub fn task_tls_write(off: u64, value: u64) {
     let base: u64 = rt_tls_addr<RtTls>();
     let next: u64 = if off == TLS_FLAGS {
