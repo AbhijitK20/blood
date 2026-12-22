@@ -584,9 +584,14 @@ priv fn interp_expr_lex_ok(inner: str) -> bool {
     let frame = try { blood.string_frame(probe, 0u64)? } catch { blood.Rejected { .. } => return false }
     if frame.pieces.len() != 1u64 { return false }
     match frame.pieces[0u64] {
-        blood.StringPiece.Expr { lo: plo, hi: phi } => plo == 3u64 && phi == 3u64 + inner.len
-        _ => false
+        blood.StringPiece.Expr { lo: plo, hi: phi } => if plo != 3u64 || phi != 3u64 + inner.len { return false }
+        _ => return false
     }
+    let toks: Vec<blood.LexToken> = try { blood.parse_lex_hole(inner)? } catch { blood.Rejected { .. } => return false }
+    for t in toks {
+        if !(t.kind is blood.Tok.End | blood.Tok.Doc) { return true }
+    }
+    false
 }
 
 /// Whether every `${...}` hole in `text`, including ones inside nested quoted literals, has
@@ -637,17 +642,15 @@ priv fn rendered_interps_ok(text: str) -> bool {
                         }
                         let .Some(hole) = slice_span_or_empty(t.text, hlo_rel, hhi_rel) else { return false }
                         if !interp_expr_lex_ok(hole) { return false }
-                        if hole.len > 0u64 {
-                            if hhi_rel - hlo_rel >= w.hi - w.lo { return false }
-                            let hlo = tlo + hlo_rel
-                            let hhi = tlo + hhi_rel
-                            if hlo < w.lo || hhi > w.hi || hhi < hlo
-                                || !std.text.is_char_boundary(text, hlo)
-                                || !std.text.is_char_boundary(text, hhi) {
-                                return false
-                            }
-                            work.push(InterpWork { lo: hlo, hi: hhi, is_hole: true })
+                        if hhi_rel - hlo_rel >= w.hi - w.lo { return false }
+                        let hlo = tlo + hlo_rel
+                        let hhi = tlo + hhi_rel
+                        if hlo < w.lo || hhi > w.hi || hhi < hlo
+                            || !std.text.is_char_boundary(text, hlo)
+                            || !std.text.is_char_boundary(text, hhi) {
+                            return false
                         }
+                        work.push(InterpWork { lo: hlo, hi: hhi, is_hole: true })
                     }
                     _ => ()
                 }
@@ -881,23 +884,13 @@ priv fn empty_rest_scan_fwd(text: str, at: u64, rest_lo: u64) -> (u64, bool) {
     }
 }
 
+priv fn empty_rest_is_delim_byte(b: u8) -> bool {
+    b == ',' || b == ')' || b == ']' || b == '}' || b == ';'
+}
+
 priv fn empty_rest_next_separator_at(text: str, at: u64, rest_lo: u64) -> bool {
     let (next, _saw_comment) = empty_rest_scan_fwd(text, at, rest_lo)
-    next >= text.len || text.byte(next) == ',' || text.byte(next) == ')'
-        || text.byte(next) == ']' || text.byte(next) == '}' || text.byte(next) == ';'
-}
-
-fn empty_rest_next_separator(text: str, at: u64, rest_lo: u64) -> bool {
-    empty_rest_next_separator_at(text, at, rest_lo)
-}
-
-priv fn empty_rest_scope_prefix(text: str, rest_lo: u64) -> str {
-    if rest_lo > text.len || !std.text.is_char_boundary(text, rest_lo) { return "" }
-    match enclosing_tpl_scope(text, rest_lo) {
-        TplScope.Hole { lo } if lo <= rest_lo => slice_span_or_empty(text, lo, rest_lo) ?? "",
-        TplScope.Top => slice_span_or_empty(text, 0u64, rest_lo) ?? "",
-        _ => "",
-    }
+    next >= text.len || empty_rest_is_delim_byte(text.byte(next))
 }
 
 priv fn empty_rest_tok_is_opener(kind: blood.Tok) -> bool {
@@ -935,35 +928,50 @@ priv fn empty_rest_lexed_last_sep(toks: Vec<blood.LexToken>) -> Option<bool> {
     Option.Some(empty_rest_tok_is_open_or_sep(toks[i - 1u64].kind))
 }
 
-priv fn empty_rest_prev_sep_state(out: str, tpl_prefix_for_scope: str) -> Option<bool> {
-    if out.len == 0u64 { return Option.Some(true) }
-    let direct: Option<Vec<blood.LexToken>> = try { Option.Some(blood.parse_lex(out)?) } catch {
-        blood.Rejected { .. } => Option.None
-    }
-    match direct {
-        .Some(toks) => return empty_rest_lexed_last_sep(toks),
-        .None => ()
-    }
-    if tpl_prefix_for_scope.len == 0u64 { return Option.None }
-    let scoped: Option<Vec<blood.LexToken>> = try { Option.Some(blood.parse_lex_hole(tpl_prefix_for_scope)?) } catch {
-        blood.Rejected { .. } => Option.None
-    }
-    match scoped {
-        .Some(toks) => empty_rest_lexed_last_sep(toks),
-        .None => Option.None,
+/// Classify whether the last meaningful token of the rendered enclosing-scope skeleton is an
+/// opener or separator. Prefix skeletons may stop inside an unclosed string/hole prefix; an
+/// unknown scope returns `Option.None` so callers fail closed.
+priv fn empty_rest_prev_sep_from_skel(skel: str) -> Option<bool> {
+    if skel.len == 0u64 { return Option.Some(true) }
+    match enclosing_tpl_scope(skel, skel.len) {
+        TplScope.Top => {
+            let lexed: Option<Vec<blood.LexToken>> = try { Option.Some(blood.parse_lex(skel)?) } catch {
+                blood.Rejected { .. } => Option.None
+            }
+            match lexed {
+                .Some(toks) => empty_rest_lexed_last_sep(toks),
+                .None => Option.None,
+            }
+        }
+        TplScope.Hole { lo } if lo <= skel.len => {
+            let seg = match slice_span_or_empty(skel, lo, skel.len) {
+                .Some(v) => v,
+                .None => return Option.None,
+            }
+            let lexed: Option<Vec<blood.LexToken>> = try { Option.Some(blood.parse_lex_hole(seg)?) } catch {
+                blood.Rejected { .. } => Option.None
+            }
+            match lexed {
+                .Some(toks) => empty_rest_lexed_last_sep(toks),
+                .None => Option.None,
+            }
+        }
+        _ => Option.None,
     }
 }
 
-priv fn empty_rest_prev_is_sep(out: str, tpl_prefix_for_scope: str) -> bool {
-    empty_rest_prev_sep_state(out, tpl_prefix_for_scope) ?? false
+priv enum EmptyRestJoinLeft {
+    Skip
+    Check { left_code: str, gap_lo: u64 }
+    Reject
 }
 
-priv fn empty_rest_left_info_from_tokens(move src: str, toks: Vec<blood.LexToken>) -> (bool, str) {
+priv fn empty_rest_left_info_from_tokens(src: str, scope_lo: u64, toks: Vec<blood.LexToken>) -> EmptyRestJoinLeft {
     let i = toks.len()
     while i > 0u64 && (toks[i - 1u64].kind is blood.Tok.End | blood.Tok.Doc) { i = i - 1u64 }
-    if i == 0u64 { return (false, "") }
+    if i == 0u64 { return EmptyRestJoinLeft.Skip }
     let last_idx = i - 1u64
-    if empty_rest_tok_is_open_or_sep(toks[last_idx].kind) { return (false, "") }
+    if empty_rest_tok_is_open_or_sep(toks[last_idx].kind) { return EmptyRestJoinLeft.Skip }
     let idx = last_idx
     let depth: u64 = 0u64
     let start_idx: u64 = 0u64
@@ -990,65 +998,91 @@ priv fn empty_rest_left_info_from_tokens(move src: str, toks: Vec<blood.LexToken
     let si = if start_idx <= last_idx { start_idx } else { last_idx }
     let lo = toks[si].span.lo.to_u64()
     let hi = toks[last_idx].span.hi.to_u64()
+    if lo > hi || hi > src.len { return EmptyRestJoinLeft.Reject }
     let code = match slice_span(src, lo, hi) {
         .Some(v) => v,
-        .None => return (true, src),
+        .None => return EmptyRestJoinLeft.Reject,
     }
-    (true, code)
+    EmptyRestJoinLeft.Check { left_code: code, gap_lo: scope_lo + hi }
 }
 
-priv fn empty_rest_left_join_info(out: str, pos: u64) -> (bool, str) {
-    if pos > out.len || !std.text.is_char_boundary(out, pos) { return (true, "") }
-    let prefix = match slice_span_or_empty(out, 0u64, pos) { .Some(v) => v, .None => return (true, "") }
-    let direct: Option<Vec<blood.LexToken>> = try { Option.Some(blood.parse_lex(prefix)?) } catch {
-        blood.Rejected { .. } => Option.None
-    }
-    match direct {
-        .Some(toks) => return empty_rest_left_info_from_tokens(move prefix, toks),
-        .None => ()
-    }
-    let scope_lo: u64 = match enclosing_tpl_scope(out, pos) {
-        TplScope.Hole { lo } if lo <= pos => lo,
-        TplScope.Top => 0u64,
-        _ => return (true, prefix),
-    }
-    let scope_lex = match slice_span_or_empty(out, scope_lo, pos) { .Some(v) => v, .None => return (true, prefix) }
-    let scoped: Option<Vec<blood.LexToken>> = try { Option.Some(blood.parse_lex_hole(scope_lex)?) } catch {
-        blood.Rejected { .. } => Option.None
-    }
-    match scoped {
-        .Some(toks) => empty_rest_left_info_from_tokens(move scope_lex, toks),
-        .None => (true, prefix),
-    }
-}
-
-fn trim_empty_rest(move out: str, text: str, at: u64, rest_lo: u64, back_tpl_end: u64) -> (str, u64) {
-    let prev = loop (i: u64 = out.len) { if i > 0 && is_ascii_ws(out.byte(i - 1)) { continue(i - 1) } else { break i } }
-    if prev > 0 && out.byte(prev - 1) == ',' {
-        let in_comment = back_tpl_end > 0u64 && back_tpl_end <= text.len
-            && std.text.is_char_boundary(text, back_tpl_end)
-            && text[0u64..back_tpl_end].contains("//")
-            && ends_with_line_comment(text[0u64..back_tpl_end])
-        if !in_comment && empty_rest_next_separator(text, at, rest_lo) {
-            let cut: str = slice_span(out, 0u64, prev - 1u64) ?? ""
-            return (cut, at)
+priv fn empty_rest_left_join_info(out: str, pos: u64) -> EmptyRestJoinLeft {
+    if pos > out.len || !std.text.is_char_boundary(out, pos) { return EmptyRestJoinLeft.Reject }
+    match enclosing_tpl_scope(out, pos) {
+        TplScope.Top => {
+            let scope_lex = match slice_span_or_empty(out, 0u64, pos) {
+                .Some(v) => v,
+                .None => return EmptyRestJoinLeft.Reject,
+            }
+            let lexed: Option<Vec<blood.LexToken>> = try { Option.Some(blood.parse_lex(scope_lex)?) } catch {
+                blood.Rejected { .. } => Option.None
+            }
+            match lexed {
+                .Some(toks) => empty_rest_left_info_from_tokens(scope_lex, 0u64, toks),
+                .None => EmptyRestJoinLeft.Reject,
+            }
         }
+        TplScope.Hole { lo } if lo <= pos => {
+            let scope_lex = match slice_span_or_empty(out, lo, pos) {
+                .Some(v) => v,
+                .None => return EmptyRestJoinLeft.Reject,
+            }
+            let lexed: Option<Vec<blood.LexToken>> = try { Option.Some(blood.parse_lex_hole(scope_lex)?) } catch {
+                blood.Rejected { .. } => Option.None
+            }
+            match lexed {
+                .Some(toks) => empty_rest_left_info_from_tokens(scope_lex, lo, toks),
+                .None => EmptyRestJoinLeft.Reject,
+            }
+        }
+        _ => EmptyRestJoinLeft.Reject,
     }
+}
+
+/// Remove an exposed left or right empty-rest comma using the rendered prefix `skel` for
+/// enclosing-scope classification; unknown prefixes return `refused = true`.
+priv fn trim_empty_rest_scoped(move out: str, skel: str, text: str, at: u64, rest_lo: u64, back_tpl_end: u64) -> (str, u64, bool) {
+    let prev = loop (i: u64 = out.len) { if i > 0u64 && is_ascii_ws(out.byte(i - 1u64)) { continue(i - 1u64) } else { break i } }
+    let in_comment = back_tpl_end > 0u64 && back_tpl_end <= text.len
+        && std.text.is_char_boundary(text, back_tpl_end)
+        && text[0u64..back_tpl_end].contains("//")
+        && ends_with_line_comment(text[0u64..back_tpl_end])
+    let has_left_comma = prev > 0u64 && out.byte(prev - 1u64) == ',' && !in_comment
     let (next, saw_comment) = empty_rest_scan_fwd(text, at, rest_lo)
-    if next < text.len && text.byte(next) == ',' {
-        let prev_sep = match empty_rest_prev_sep_state(out, "") {
-            .Some(v) => v,
-            .None => empty_rest_prev_is_sep(out, empty_rest_scope_prefix(text, rest_lo)),
+    if has_left_comma {
+        let next_is_sep = next >= text.len || empty_rest_is_delim_byte(text.byte(next))
+        if next_is_sep {
+            let cut: str = slice_span(out, 0u64, prev - 1u64) ?? ""
+            return (cut, at, false)
         }
-        let next_sep = empty_rest_next_separator_at(text, next + 1u64, next + 1u64)
+    }
+    if next < text.len && text.byte(next) == ',' {
+        let prev_sep_opt: Option<bool> = if has_left_comma {
+            Option.Some(true)
+        } else {
+            empty_rest_prev_sep_from_skel(skel)
+        }
+        let prev_sep = match prev_sep_opt {
+            .Some(v) => v,
+            .None => return (out, at, true),
+        }
+        let next_sep = empty_rest_next_separator_at(text, next + 1u64, 0u64)
         if prev_sep || next_sep {
             let after = loop (i: u64 = next + 1u64) { if i < text.len && is_ascii_ws(text.byte(i)) { continue(i + 1u64) } else { break i } }
             if saw_comment && at <= next && std.text.is_char_boundary(text, at) { out.push(text[at..next]) }
-            return (out, after)
+            return (out, after, false)
         }
     }
-    (out, at)
+    (out, at, false)
 }
+
+priv fn trim_empty_rest(move out: str, text: str, at: u64, rest_lo: u64, back_tpl_end: u64) -> (str, u64) {
+    let skel = ""
+    skel.push(out)
+    let (trimmed, next_at, _refused) = trim_empty_rest_scoped(move out, skel, text, at, rest_lo, back_tpl_end)
+    (trimmed, next_at)
+}
+
 fn join_rest_args(parts: Vec<str>, eol: str) -> str {
     let out = ""
     for i in 0..parts.len() {
