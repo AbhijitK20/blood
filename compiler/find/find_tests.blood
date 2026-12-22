@@ -7722,7 +7722,7 @@ test "find replace guards empty hole prefixes, rejected scopes, and mixed bounda
     let lit_abs: Vec<u64> = [pre.len, pre.len + lit0.len + rend0.len, pref.len]
     let tpl_pref: str = slice_span(pref, pre.len, pref.len) ?? ""
     let tpl_off = lit_abs[1] + lit1.len - pre.len
-    assert enclosing_tpl_scope(tpl_pref, tpl_off) is TplScope.Hole { lo: hole_lo } && hole_lo == tpl_off
+    assert enclosing_tpl_scope(tpl_pref, tpl_off) is TplScope.Hole { lo: hole_lo, .. } && hole_lo == tpl_off
     let applied_marks: Vec<ParenMark> = []
     let empty_ok = guard_applied_nl_at(
         AppliedNlSpec { body_pre_len: pre.len, lit: 1u64, off: lit1.len, extra_nl: false, check_ctor: false, max_marks: 64u64, in_hole: false },
@@ -7786,6 +7786,151 @@ test "surface_splice_count counts QuoteMatch arm splices" {
         types: [], pats: [],
     }
     assert surface_splice_count_at_most_one(s_one, blood.SurfaceExprId.of(0u64))
+}
+
+test "find replace refuses comma-less for joins after pipe, closure, and generic first items" {
+    let v_src = "fn t(a: i64) { app.wrap() }"
+    let (p1_out, p1_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[a | a\n..$$xs\nfor x in 0..1 { break x } else { 0 }]")?
+    assert p1_u == 1u32 && p1_out == v_src
+    let (p2_out, p2_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[a | a\n..$$xs\nfor x in xs {}]")?
+    assert p2_u == 1u32 && p2_out == v_src
+    let (p3_out, p3_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[|x| x\n..$$xs\nfor x in 0..1 { break x } else { 0 }]")?
+    assert p3_u == 1u32 && p3_out == v_src
+    let (p4_out, p4_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[f<A, B>()\n..$$xs\nfor x in 0..1 { break x } else { 0 }]")?
+    assert p4_u == 1u32 && p4_out == v_src
+    let (p5_out, p5_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "\"$${[a | a\n..$$xs\nfor x in 0..1 { break x } else { 0 }]}\"")?
+    assert p5_u == 1u32 && p5_out == v_src
+    let (c1_out, c1_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[z, a | a\n..$$xs\nfor x in 0..1 { break x } else { 0 }]")?
+    assert c1_u == 0u32
+    let (c1_t, c1_root) = parse_fn_surface(c1_out)?
+    assert match c1_t.exprs[c1_root.index()].kind {
+        blood.SurfaceExprKind.List { items } => items.len() == 3u64
+            && (c1_t.exprs[items[2u64].index()].kind is blood.SurfaceExprKind.For { .. }),
+        _ => false
+    }
+    let (c2_out, c2_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[f<A, B>()\nb\n..$$xs\nfor x in 0..1 { break x } else { 0 }]")?
+    assert c2_u == 0u32
+    let (c2_t, c2_root) = parse_fn_surface(c2_out)?
+    assert match c2_t.exprs[c2_root.index()].kind {
+        blood.SurfaceExprKind.List { items } => items.len() == 3u64
+            && (c2_t.exprs[items[2u64].index()].kind is blood.SurfaceExprKind.For { .. }),
+        _ => false
+    }
+    let (c3_out, c3_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "app.f(a | a\n..$$xs\nfor x in 0..1 { break x } else { 0 })")?
+    assert c3_u == 0u32
+    let (c3_t, c3_root) = parse_fn_surface(c3_out)?
+    let .Some(c3_args) = call_or_dot_args(c3_t, c3_root) else { assert false; return }
+    assert c3_args.len() == 2u64
+    assert c3_t.exprs[c3_args[1u64].value.index()].kind is blood.SurfaceExprKind.For { .. }
+}
+
+test "find replace preserves trailing commas after bare control list items" {
+    let v_src = "fn t() { app.wrap() }"
+    let (r1_out, r1_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[return, ..$$xs]")?
+    assert r1_u == 0u32 && r1_out == "fn t() { [return, ] }"
+    let (r1_t, r1_root) = parse_fn_surface(r1_out)?
+    assert match r1_t.exprs[r1_root.index()].kind {
+        blood.SurfaceExprKind.List { items } => items.len() == 1u64
+            && (r1_t.exprs[items[0u64].index()].kind is blood.SurfaceExprKind.Return { value: .None }),
+        _ => false
+    }
+    let (r2_out, r2_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[return,\n..$$xs]")?
+    assert r2_u == 0u32 && r2_out == "fn t() { [return,\n] }"
+    let (r2_t, r2_root) = parse_fn_surface(r2_out)?
+    assert match r2_t.exprs[r2_root.index()].kind {
+        blood.SurfaceExprKind.List { items } => items.len() == 1u64
+            && (r2_t.exprs[items[0u64].index()].kind is blood.SurfaceExprKind.Return { value: .None }),
+        _ => false
+    }
+    let two_src = "fn t() { app.wrap(app.wrap()) }"
+    let (r3_out, r3_u) = plan_resolved_out(two_src, "app.wrap(..$$xs, app.wrap(..$$ys))", "[return, ..$$xs, ..$$ys]")?
+    assert r3_u == 0u32 && r3_out == "fn t() { [return, ] }"
+    let (r3_t, r3_root) = parse_fn_surface(r3_out)?
+    assert match r3_t.exprs[r3_root.index()].kind {
+        blood.SurfaceExprKind.List { items } => items.len() == 1u64
+            && (r3_t.exprs[items[0u64].index()].kind is blood.SurfaceExprKind.Return { value: .None }),
+        _ => false
+    }
+    let b_src = "fn t() { loop { app.wrap() } }"
+    let (b_out, b_u) = plan_resolved_out(b_src, "app.wrap(..$$xs)", "[break, ..$$xs]")?
+    assert b_u == 0u32 && b_out == "fn t() { loop { [break, ] } }"
+    let b_parsed = blood.parse(b_out)?
+    let b_ok = false
+    for bi in 0..b_parsed.exprs.len() {
+        let hit = match b_parsed.exprs[bi].kind {
+            blood.SurfaceExprKind.List { items } => items.len() == 1u64
+                && (b_parsed.exprs[items[0u64].index()].kind is blood.SurfaceExprKind.Break { value: .None }),
+            _ => false,
+        }
+        if hit { b_ok = true }
+    }
+    assert b_ok
+    let (i_out, i_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "\"$${[return, ..$$xs]}\"")?
+    assert i_u == 0u32 && i_out == "fn t() { \"$${[return, ]}\" }"
+    let _ = blood.parse(i_out)?
+    let (i_t, i_h) = fn_format_hole(i_out)?
+    assert match i_t.exprs[i_h.index()].kind {
+        blood.SurfaceExprKind.List { items } => items.len() == 1u64
+            && (i_t.exprs[items[0u64].index()].kind is blood.SurfaceExprKind.Return { value: .None }),
+        _ => false
+    }
+    let (c1_out, c1_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[return 1, ..$$xs]")?
+    assert c1_u == 0u32 && c1_out == "fn t() { [return 1] }"
+    let (c1_t, c1_root) = parse_fn_surface(c1_out)?
+    assert match c1_t.exprs[c1_root.index()].kind {
+        blood.SurfaceExprKind.List { items } => items.len() == 1u64
+            && (c1_t.exprs[items[0u64].index()].kind is blood.SurfaceExprKind.Return { value: .Some(_) }),
+        _ => false
+    }
+    let (c2_out, c2_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[return, ..$$xs, ]")?
+    assert c2_u == 0u32 && c2_out == "fn t() { [return, ] }"
+    let _ = parse_fn_surface(c2_out)?
+    let (c3_out, c3_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "app.f(return, ..$$xs)")?
+    assert c3_u == 0u32 && c3_out == "fn t() { app.f(return) }"
+    let (c3_t, c3_root) = parse_fn_surface(c3_out)?
+    let .Some(c3_args) = call_or_dot_args(c3_t, c3_root) else { assert false; return }
+    assert c3_args.len() == 1u64
+    assert c3_t.exprs[c3_args[0u64].value.index()].kind is blood.SurfaceExprKind.Return { value: .None }
+    let (c4_out, c4_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[r#return, ..$$xs]")?
+    assert c4_u == 0u32 && c4_out == "fn t() { [r#return] }"
+    let _ = parse_fn_surface(c4_out)?
+    let (c5_out, c5_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[return\n..$$xs]")?
+    assert c5_u == 0u32 && c5_out == "fn t() { [return\n] }"
+    let _ = parse_fn_surface(c5_out)?
+}
+
+test "find replace bounds empty-rest joins to the enclosing interpolation hole" {
+    let v_src = "fn t(a: i64) { app.wrap() }"
+    let (i_out, i_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "\"$${app.f(a\n..$$xs\n|x| x)}\"")?
+    assert i_u == 0u32 && i_out == "fn t(a: i64) { \"$${app.f(a\n\n|x| x)}\" }"
+    let _ = blood.parse(i_out)?
+    let (i_t, i_h) = fn_format_hole(i_out)?
+    let .Some(i_args) = call_or_dot_args(i_t, i_h) else { assert false; return }
+    assert i_args.len() == 2u64
+    assert i_t.exprs[i_args[0u64].value.index()].kind is blood.SurfaceExprKind.Path { name: "a" }
+    assert i_t.exprs[i_args[1u64].value.index()].kind is blood.SurfaceExprKind.Closure { .. }
+    let (t_out, t_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "app.f(a\n..$$xs\n|x| x)")?
+    assert t_u == 0u32 && t_out == "fn t(a: i64) { app.f(a\n\n|x| x) }"
+    let (t_s, t_root) = parse_fn_surface(t_out)?
+    let .Some(t_args) = call_or_dot_args(t_s, t_root) else { assert false; return }
+    assert t_args.len() == 2u64
+    assert t_s.exprs[t_args[0u64].value.index()].kind is blood.SurfaceExprKind.Path { name: "a" }
+    assert t_s.exprs[t_args[1u64].value.index()].kind is blood.SurfaceExprKind.Closure { .. }
+    assert !starts_line_continuation_for("|x| x)", false)
+    assert starts_line_continuation_for("| b)", false)
+    let (r_out, r_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "\"$${app.f(a\n..$$xs\n|| 1)}\"")?
+    assert r_u == 1u32 && r_out == v_src
+}
+
+test "find replace rejects malformed suffix skeleton slots at mid-UTF-8 offsets" {
+    let utf_tpl = Template {
+        text: "é",
+        slots: [Slot { lo: 1u64, hi: 1u64, fill: Fill.Rest { name: "xs" } }],
+    }
+    let buf = ""
+    let bsep = ""
+    let has_bsep = false
+    assert !append_rest_skel_suffix(mut buf, utf_tpl, 0u64, 0u64, "g()", 0u64, "\n", mut bsep, mut has_bsep)
 }
 
 priv fn surface_format_first_hole(t: blood.Surface, id: blood.SurfaceExprId) -> Option<blood.SurfaceExprId> {

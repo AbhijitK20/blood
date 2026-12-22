@@ -31,26 +31,35 @@ priv struct FillBuild {
 }
 
 /// Append the template suffix after `start_si`/`start_at` as a complete rendered skeleton.
-priv fn append_rest_skel_suffix(mut buf: str, tpl: Template, start_si: u64, start_at: u64, break_sep: str) {
+/// Returns false on malformed slot spans or invalid UTF-8 boundaries instead of dropping bytes.
+/// `break_sep` is computed lazily only when a suffix `Fill.Break` needs it.
+priv fn append_rest_skel_suffix(mut buf: str, tpl: Template, start_si: u64, start_at: u64, body: str, lo: u64, eol: str, mut break_sep: str, mut has_break_sep: bool) -> bool {
     let cur_at = start_at
     for rj in start_si..tpl.slots.len() {
         let rs = tpl.slots[rj]
-        if rs.lo < cur_at { continue }
-        if cur_at <= rs.lo && rs.lo <= tpl.text.len
-            && std.text.is_char_boundary(tpl.text, cur_at)
-            && std.text.is_char_boundary(tpl.text, rs.lo) {
-            buf.push(tpl.text[cur_at..rs.lo])
+        if rs.lo > rs.hi || rs.hi > tpl.text.len
+            || !std.text.is_char_boundary(tpl.text, cur_at)
+            || !std.text.is_char_boundary(tpl.text, rs.lo)
+            || !std.text.is_char_boundary(tpl.text, rs.hi) {
+            return false
         }
+        if rs.lo < cur_at { continue }
+        buf.push(tpl.text[cur_at..rs.lo])
         match rs.fill {
-            Fill.Break => buf.push(break_sep),
+            Fill.Break => {
+                if !has_break_sep {
+                    break_sep = separator(body, lo, eol)
+                    has_break_sep = true
+                }
+                buf.push(break_sep)
+            }
             Fill.Hole { .. } | Fill.Rest { .. } => buf.push(" 0 "),
         }
         cur_at = rs.hi
     }
-    if cur_at <= tpl.text.len && std.text.is_char_boundary(tpl.text, cur_at)
-        && std.text.is_char_boundary(tpl.text, tpl.text.len) {
-        buf.push(tpl.text[cur_at..tpl.text.len])
-    }
+    if cur_at > tpl.text.len || !std.text.is_char_boundary(tpl.text, cur_at) { return false }
+    buf.push(tpl.text[cur_at..tpl.text.len])
+    true
 }
 
 /// Expand template slots into literal chunks and hole calls, applying statement separators,
@@ -69,7 +78,8 @@ priv fn fill_build_rest(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, 
     let empty_rest_joins: Vec<(u64, u64)> = []
     let cur = ""
     let skel = ""
-    let break_sep = separator(body, lo, eol)
+    let break_sep = ""
+    let has_break_sep = false
     let at: u64 = 0u64
     for si in 0..tpl.slots.len() {
         let s = tpl.slots[si]
@@ -83,6 +93,10 @@ priv fn fill_build_rest(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, 
         at = s.hi
         match s.fill {
             Fill.Break => {
+                if !has_break_sep {
+                    break_sep = separator(body, lo, eol)
+                    has_break_sep = true
+                }
                 cur.push(break_sep)
                 skel.push(break_sep)
             }
@@ -100,11 +114,24 @@ priv fn fill_build_rest(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, 
                     if parts.len() == 0u64 {
                         let prev_len = cur.len()
                         let back_end = if tpl.text.contains("//") { trailing_comma_tpl_end(cur, lits.len(), chunk_tpl_lo, chunk_tpl_hi, chunk_lit, chunk_base) } else { 0u64 }
+                        let plan = empty_rest_plan_trim(cur, tpl.text, at, s.lo, back_end)
+                        let needs_skel = match plan {
+                            EmptyRestTrimPlan.DropLeftUnlessBareControl { .. } | EmptyRestTrimPlan.CheckRight { .. } => true,
+                            _ => false,
+                        }
                         let full_skel = ""
-                        full_skel.push(skel)
                         let skel_off = skel.len
-                        append_rest_skel_suffix(mut full_skel, tpl, si + 1u64, at, break_sep)
-                        let (trimmed, next_at, refused) = trim_empty_rest_scoped(move cur, full_skel, skel_off, tpl.text, at, s.lo, back_end)
+                        if needs_skel {
+                            full_skel.push(skel)
+                            if !append_rest_skel_suffix(mut full_skel, tpl, si + 1u64, at, body, lo, eol, mut break_sep, mut has_break_sep) {
+                                return Option<FillBuild>.Some(FillBuild {
+                                    lits: [], holes: [], fixed_vals: [], chunk_tpl_lo: [], chunk_tpl_hi: [],
+                                    chunk_lit: [], chunk_base: [], empty_rest_joins: [], refused: true,
+                                })
+                            }
+                        }
+                        let cur_len = cur.len()
+                        let (trimmed, next_at, refused) = empty_rest_apply_trim(move cur, plan, full_skel, skel_off, cur_len, tpl.text, at)
                         if refused {
                             return Option<FillBuild>.Some(FillBuild {
                                 lits: [], holes: [], fixed_vals: [], chunk_tpl_lo: [], chunk_tpl_hi: [],
@@ -613,22 +640,48 @@ priv fn fill_with(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, tpl: T
                             interp.stmt_head_refused = true
                             return Option<str>.None
                         }
-                        EmptyRestJoinLeft.Check { left_code, gap_lo, after_lbracket } => {
-                            let right_seg = match slice_span_or_empty(out, lp, out.len) {
+                        EmptyRestJoinLeft.Check { left_code, gap_lo, scope_hi, in_lbracket, lbracket_lo, lbracket_hi } => {
+                            if scope_hi > out.len || !std.text.is_char_boundary(out, scope_hi)
+                                || lp > scope_hi || gap_lo > scope_hi || gap_lo > out.len
+                                || !std.text.is_char_boundary(out, gap_lo) {
+                                interp.stmt_head_refused = true
+                                return Option<str>.None
+                            }
+                            let right_seg = match slice_span_or_empty(out, lp, scope_hi) {
                                 .Some(v) => v,
                                 .None => {
                                     interp.stmt_head_refused = true
                                     return Option<str>.None
                                 }
                             }
-                            if gap_lo > out.len || !std.text.is_char_boundary(out, gap_lo) {
-                                interp.stmt_head_refused = true
-                                return Option<str>.None
+                            let scope_slice = match slice_span_or_empty(out, 0u64, scope_hi) {
+                                .Some(v) => v,
+                                .None => {
+                                    interp.stmt_head_refused = true
+                                    return Option<str>.None
+                                }
+                            }
+                            let for_conflict = if in_lbracket && starts_with_word_at(right_seg, 0u64, right_seg.len, "for") {
+                                if lbracket_lo > lbracket_hi || lbracket_hi > out.len
+                                    || !std.text.is_char_boundary(out, lbracket_lo)
+                                    || !std.text.is_char_boundary(out, lbracket_hi) {
+                                    interp.stmt_head_refused = true
+                                    return Option<str>.None
+                                }
+                                let bracket_code = match slice_span(out, lbracket_lo, lbracket_hi) {
+                                    .Some(v) => v,
+                                    .None => {
+                                        interp.stmt_head_refused = true
+                                        return Option<str>.None
+                                    }
+                                }
+                                empty_rest_is_single_expr(bracket_code)
+                            } else {
+                                false
                             }
                             let conflicts = starts_line_continuation_for(right_seg, false)
-                                || needs_paste_parens_lr(0u8, out, gap_lo, "", left_code, false)
-                                || (after_lbracket && starts_with_word_at(right_seg, 0u64, right_seg.len, "for")
-                                    && empty_rest_is_single_expr(left_code))
+                                || needs_paste_parens_lr(0u8, scope_slice, gap_lo, "", left_code, false)
+                                || for_conflict
                             if conflicts {
                                 interp.stmt_head_refused = true
                                 return Option<str>.None

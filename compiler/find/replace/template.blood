@@ -10,7 +10,8 @@ enum Fill {
     /// (so grouping is decided against the match site's enclosing context rather than a synthetic
     /// wrapper block).
     Hole { name: str, slot: OuterSlot, bare_arg: bool, root: bool, gt_lo: u64 = 0u64, gt_hi: u64 = 0u64, lhs_lo: u64 = 0u64, lhs_hi: u64 = 0u64, gt_wrapped: bool = false, gt_no_struct: bool = false, gt_ctor_may_true: bool = false }
-    /// A rest hole `..$xs`: it may take none, and then takes the comma before it.
+    /// A rest hole `..$xs`: it may take none; an exposed left or right empty-rest comma is
+    /// dropped, except that a trailing comma before `]` is retained after a bare `return`/`break`.
     Rest { name: str }
     /// The break between two template statements.
     Break
@@ -921,21 +922,21 @@ priv fn empty_rest_tok_is_open_or_sep(kind: blood.Tok) -> bool {
     empty_rest_tok_is_opener(kind) || empty_rest_tok_is_sep(kind)
 }
 
-priv fn empty_rest_lexed_last_sep(toks: Vec<blood.LexToken>) -> Option<bool> {
+priv fn empty_rest_tok_from_lexed(toks: Vec<blood.LexToken>) -> Option<Option<blood.Tok>> {
     let i = toks.len()
     while i > 0u64 && (toks[i - 1u64].kind is blood.Tok.End | blood.Tok.Doc) { i = i - 1u64 }
-    if i == 0u64 { return Option.Some(true) }
-    Option.Some(empty_rest_tok_is_open_or_sep(toks[i - 1u64].kind))
+    if i == 0u64 { return Option<Option<blood.Tok>>.Some(Option<blood.Tok>.None) }
+    Option<Option<blood.Tok>>.Some(Option<blood.Tok>.Some(toks[i - 1u64].kind))
 }
 
-/// Classify whether the last meaningful token of the rendered enclosing-scope skeleton is an
-/// opener or separator. The complete skeleton is classified at `off`; an unknown scope returns
-/// `Option.None` so callers fail closed.
-priv fn empty_rest_prev_sep_from_skel(skel: str, off: u64) -> Option<bool> {
+/// Classify the last meaningful token of the complete rendered skeleton `skel` before `off`,
+/// inside the enclosing scope at `off`. Unknown scopes or lex failures return `Option.None` so
+/// callers fail closed; an empty prefix returns `Option.Some(Option.None)`.
+priv fn empty_rest_prev_tok_from_skel(skel: str, off: u64) -> Option<Option<blood.Tok>> {
     if off > skel.len || !std.text.is_char_boundary(skel, off) { return Option.None }
     match enclosing_tpl_scope(skel, off) {
         TplScope.Top => {
-            if off == 0u64 { return Option.Some(true) }
+            if off == 0u64 { return Option.Some(Option<blood.Tok>.None) }
             let seg = match slice_span_or_empty(skel, 0u64, off) {
                 .Some(v) => v,
                 .None => return Option.None,
@@ -944,11 +945,12 @@ priv fn empty_rest_prev_sep_from_skel(skel: str, off: u64) -> Option<bool> {
                 blood.Rejected { .. } => Option.None
             }
             match lexed {
-                .Some(toks) => empty_rest_lexed_last_sep(toks),
+                .Some(toks) => empty_rest_tok_from_lexed(toks),
                 .None => Option.None,
             }
         }
-        TplScope.Hole { lo } if lo <= off => {
+        TplScope.Hole { lo, .. } if lo <= off => {
+            if lo == off { return Option.Some(Option<blood.Tok>.None) }
             let seg = match slice_span_or_empty(skel, lo, off) {
                 .Some(v) => v,
                 .None => return Option.None,
@@ -957,7 +959,7 @@ priv fn empty_rest_prev_sep_from_skel(skel: str, off: u64) -> Option<bool> {
                 blood.Rejected { .. } => Option.None
             }
             match lexed {
-                .Some(toks) => empty_rest_lexed_last_sep(toks),
+                .Some(toks) => empty_rest_tok_from_lexed(toks),
                 .None => Option.None,
             }
         }
@@ -965,9 +967,21 @@ priv fn empty_rest_prev_sep_from_skel(skel: str, off: u64) -> Option<bool> {
     }
 }
 
+/// Classify whether the last meaningful token of the complete rendered skeleton before `off` is
+/// an opener or separator. Unknown scopes return `Option.None` so callers fail closed.
+priv fn empty_rest_prev_sep_from_skel(skel: str, off: u64) -> Option<bool> {
+    match empty_rest_prev_tok_from_skel(skel, off) {
+        Option.Some(tok_opt) => Option.Some(match tok_opt {
+            Option.Some(kind) => empty_rest_tok_is_open_or_sep(kind),
+            Option.None => true,
+        }),
+        Option.None => Option.None,
+    }
+}
+
 priv enum EmptyRestJoinLeft {
     Skip
-    Check { left_code: str, gap_lo: u64, after_lbracket: bool }
+    Check { left_code: str, gap_lo: u64, scope_hi: u64, in_lbracket: bool, lbracket_lo: u64, lbracket_hi: u64 }
     Reject
 }
 
@@ -981,7 +995,7 @@ priv fn empty_rest_is_single_expr(code: str) -> bool {
     c.pos >= c.tokens.len() || c.tokens[c.pos].kind is blood.Tok.End
 }
 
-priv fn empty_rest_left_info_from_tokens(src: str, scope_lo: u64, toks: Vec<blood.LexToken>) -> EmptyRestJoinLeft {
+priv fn empty_rest_left_info_from_tokens(src: str, scope_lo: u64, scope_hi: u64, toks: Vec<blood.LexToken>) -> EmptyRestJoinLeft {
     let i = toks.len()
     while i > 0u64 && (toks[i - 1u64].kind is blood.Tok.End | blood.Tok.Doc) { i = i - 1u64 }
     if i == 0u64 { return EmptyRestJoinLeft.Skip }
@@ -990,7 +1004,6 @@ priv fn empty_rest_left_info_from_tokens(src: str, scope_lo: u64, toks: Vec<bloo
     let idx = last_idx
     let depth: u64 = 0u64
     let start_idx: u64 = 0u64
-    let after_lbracket = false
     let stopped = false
     while !stopped {
         let kind = toks[idx].kind
@@ -999,7 +1012,6 @@ priv fn empty_rest_left_info_from_tokens(src: str, scope_lo: u64, toks: Vec<bloo
         } else if empty_rest_tok_is_opener(kind) {
             if depth == 0u64 {
                 start_idx = idx + 1u64
-                after_lbracket = kind is blood.Tok.Punct { p: blood.Punct.LBracket }
                 stopped = true
             } else {
                 depth = depth - 1u64
@@ -1020,7 +1032,68 @@ priv fn empty_rest_left_info_from_tokens(src: str, scope_lo: u64, toks: Vec<bloo
         .Some(v) => v,
         .None => return EmptyRestJoinLeft.Reject,
     }
-    EmptyRestJoinLeft.Check { left_code: code, gap_lo: scope_lo + hi, after_lbracket: after_lbracket }
+
+    // Delimiter-only backward scan for the enclosing unmatched opener, ignoring separators.
+    let didx = last_idx
+    let ddepth: u64 = 0u64
+    let found_opener = false
+    let opener_idx: u64 = 0u64
+    let opener_is_lbracket = false
+    let dstopped = false
+    while !dstopped {
+        let dk = toks[didx].kind
+        if empty_rest_tok_is_closer(dk) {
+            ddepth = ddepth + 1u64
+        } else if empty_rest_tok_is_opener(dk) {
+            if ddepth == 0u64 {
+                found_opener = true
+                opener_idx = didx
+                opener_is_lbracket = dk is blood.Tok.Punct { p: blood.Punct.LBracket }
+                dstopped = true
+            } else {
+                ddepth = ddepth - 1u64
+            }
+        }
+        if !dstopped {
+            if didx == 0u64 {
+                if ddepth > 0u64 { return EmptyRestJoinLeft.Reject }
+                dstopped = true
+            } else {
+                didx = didx - 1u64
+            }
+        }
+    }
+    let in_lbracket = found_opener && opener_is_lbracket
+    let lbracket_lo: u64 = 0u64
+    let lbracket_hi: u64 = 0u64
+    if in_lbracket {
+        let b_start = opener_idx + 1u64
+        let b_found = false
+        while b_start <= last_idx {
+            if !(toks[b_start].kind is blood.Tok.Doc) {
+                b_found = true
+                break
+            }
+            b_start = b_start + 1u64
+        }
+        if !b_found || b_start > last_idx { return EmptyRestJoinLeft.Reject }
+        let b_lo_rel = toks[b_start].span.lo.to_u64()
+        let b_hi_rel = toks[last_idx].span.hi.to_u64()
+        if b_lo_rel > b_hi_rel || b_hi_rel > src.len { return EmptyRestJoinLeft.Reject }
+        let b_lo = scope_lo + b_lo_rel
+        let b_hi = scope_lo + b_hi_rel
+        if b_lo > b_hi || b_hi > scope_hi { return EmptyRestJoinLeft.Reject }
+        lbracket_lo = b_lo
+        lbracket_hi = b_hi
+    }
+    EmptyRestJoinLeft.Check {
+        left_code: code,
+        gap_lo: scope_lo + hi,
+        scope_hi: scope_hi,
+        in_lbracket: in_lbracket,
+        lbracket_lo: lbracket_lo,
+        lbracket_hi: lbracket_hi,
+    }
 }
 
 priv fn empty_rest_left_join_info(out: str, pos: u64) -> EmptyRestJoinLeft {
@@ -1035,11 +1108,11 @@ priv fn empty_rest_left_join_info(out: str, pos: u64) -> EmptyRestJoinLeft {
                 blood.Rejected { .. } => Option.None
             }
             match lexed {
-                .Some(toks) => empty_rest_left_info_from_tokens(scope_lex, 0u64, toks),
+                .Some(toks) => empty_rest_left_info_from_tokens(scope_lex, 0u64, out.len, toks),
                 .None => EmptyRestJoinLeft.Reject,
             }
         }
-        TplScope.Hole { lo } if lo <= pos => {
+        TplScope.Hole { lo, hi } if lo <= pos && pos <= hi && hi <= out.len => {
             let scope_lex = match slice_span_or_empty(out, lo, pos) {
                 .Some(v) => v,
                 .None => return EmptyRestJoinLeft.Reject,
@@ -1048,7 +1121,7 @@ priv fn empty_rest_left_join_info(out: str, pos: u64) -> EmptyRestJoinLeft {
                 blood.Rejected { .. } => Option.None
             }
             match lexed {
-                .Some(toks) => empty_rest_left_info_from_tokens(scope_lex, lo, toks),
+                .Some(toks) => empty_rest_left_info_from_tokens(scope_lex, lo, hi, toks),
                 .None => EmptyRestJoinLeft.Reject,
             }
         }
@@ -1056,9 +1129,16 @@ priv fn empty_rest_left_join_info(out: str, pos: u64) -> EmptyRestJoinLeft {
     }
 }
 
-/// Remove an exposed left or right empty-rest comma using the rendered prefix `skel` for
-/// enclosing-scope classification; unknown prefixes return `refused = true`.
-priv fn trim_empty_rest_scoped(move out: str, skel: str, skel_off: u64, text: str, at: u64, rest_lo: u64, back_tpl_end: u64) -> (str, u64, bool) {
+@derive(Copy)
+priv enum EmptyRestTrimPlan {
+    Keep
+    DropLeft { cut_len: u64 }
+    DropLeftUnlessBareControl { cut_len: u64 }
+    CheckRight { comma_at: u64, saw_comment: bool }
+}
+
+/// Plan an empty-rest comma trim from the rendered prefix and the single forward trivia scan.
+priv fn empty_rest_plan_trim(out: str, text: str, at: u64, rest_lo: u64, back_tpl_end: u64) -> EmptyRestTrimPlan {
     let prev = loop (i: u64 = out.len) { if i > 0u64 && is_ascii_ws(out.byte(i - 1u64)) { continue(i - 1u64) } else { break i } }
     let in_comment = back_tpl_end > 0u64 && back_tpl_end <= text.len
         && std.text.is_char_boundary(text, back_tpl_end)
@@ -1069,31 +1149,78 @@ priv fn trim_empty_rest_scoped(move out: str, skel: str, skel_off: u64, text: st
     if has_left_comma {
         let next_is_sep = next >= text.len || empty_rest_is_delim_byte(text.byte(next))
         if next_is_sep {
-            let cut: str = slice_span(out, 0u64, prev - 1u64) ?? ""
-            return (cut, at, false)
+            if next < text.len && text.byte(next) == ']' {
+                return EmptyRestTrimPlan.DropLeftUnlessBareControl { cut_len: prev - 1u64 }
+            }
+            return EmptyRestTrimPlan.DropLeft { cut_len: prev - 1u64 }
         }
     }
     if next < text.len && text.byte(next) == ',' {
-        let prev_sep = match empty_rest_prev_sep_from_skel(skel, skel_off) {
-            .Some(v) => v,
-            .None => return (out, at, true),
+        return EmptyRestTrimPlan.CheckRight { comma_at: next, saw_comment: saw_comment }
+    }
+    EmptyRestTrimPlan.Keep
+}
+
+/// Apply a planned empty-rest trim against the complete skeleton; `skel_off` is the rendered-prefix
+/// offset in `full_skel`, and `cur_len` is the current literal chunk length. Before `]` the left
+/// comma is retained when the complete skeleton ends in a bare `return` or `break`; unknown
+/// scopes or invalid offsets fail closed with `refused = true`.
+priv fn empty_rest_apply_trim(move out: str, plan: EmptyRestTrimPlan, full_skel: str, skel_off: u64, cur_len: u64, text: str, at: u64) -> (str, u64, bool) {
+    match plan {
+        EmptyRestTrimPlan.Keep => (out, at, false),
+        EmptyRestTrimPlan.DropLeft { cut_len } => {
+            let cut: str = slice_span(out, 0u64, cut_len) ?? ""
+            (cut, at, false)
         }
-        let next_sep = empty_rest_next_separator_at(text, next + 1u64, 0u64)
-        if prev_sep || next_sep {
-            let after = loop (i: u64 = next + 1u64) { if i < text.len && is_ascii_ws(text.byte(i)) { continue(i + 1u64) } else { break i } }
-            if saw_comment && at <= next && std.text.is_char_boundary(text, at) { out.push(text[at..next]) }
-            return (out, after, false)
+        EmptyRestTrimPlan.DropLeftUnlessBareControl { cut_len } => {
+            if cur_len < cut_len { return (out, at, true) }
+            let dropped = cur_len - cut_len
+            if dropped > skel_off { return (out, at, true) }
+            let skel_cut = skel_off - dropped
+            match empty_rest_prev_tok_from_skel(full_skel, skel_cut) {
+                Option.None => (out, at, true),
+                Option.Some(tok_opt) => {
+                    let keep = match tok_opt {
+                        Option.Some(k) => k is blood.Tok.Keyword { k: blood.Keyword.Return | blood.Keyword.Break },
+                        Option.None => false,
+                    }
+                    if keep { (out, at, false) } else {
+                        let cut: str = slice_span(out, 0u64, cut_len) ?? ""
+                        (cut, at, false)
+                    }
+                }
+            }
+        }
+        EmptyRestTrimPlan.CheckRight { comma_at, saw_comment } => {
+            let prev_sep = match empty_rest_prev_sep_from_skel(full_skel, skel_off) {
+                Option.Some(v) => v,
+                Option.None => return (out, at, true),
+            }
+            let next_sep = empty_rest_next_separator_at(text, comma_at + 1u64, 0u64)
+            if prev_sep || next_sep {
+                let after = loop (i: u64 = comma_at + 1u64) { if i < text.len && is_ascii_ws(text.byte(i)) { continue(i + 1u64) } else { break i } }
+                if saw_comment && at <= comma_at && std.text.is_char_boundary(text, at) { out.push(text[at..comma_at]) }
+                return (out, after, false)
+            }
+            (out, at, false)
         }
     }
-    (out, at, false)
 }
 
 priv fn trim_empty_rest(move out: str, text: str, at: u64, rest_lo: u64, back_tpl_end: u64) -> (str, u64) {
+    let plan = empty_rest_plan_trim(out, text, at, rest_lo, back_tpl_end)
+    let needs_skel = match plan {
+        EmptyRestTrimPlan.DropLeftUnlessBareControl { .. } | EmptyRestTrimPlan.CheckRight { .. } => true,
+        _ => false,
+    }
     let skel = ""
-    skel.push(out)
-    let skel_off = skel.len
-    if at <= text.len && std.text.is_char_boundary(text, at) { skel.push(text[at..text.len]) }
-    let (trimmed, next_at, _refused) = trim_empty_rest_scoped(move out, skel, skel_off, text, at, rest_lo, back_tpl_end)
+    let skel_off = out.len
+    if needs_skel && at <= text.len && std.text.is_char_boundary(text, at) {
+        skel.push(out)
+        skel.push(text[at..text.len])
+    }
+    let cur_len = out.len
+    let (trimmed, next_at, _refused) = empty_rest_apply_trim(move out, plan, skel, skel_off, cur_len, text, at)
     (trimmed, next_at)
 }
 

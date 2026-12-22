@@ -348,7 +348,7 @@ priv fn newline_after_prev_expr_scoped(skeleton: str, off: u64) -> bool {
         TplScope.InStringText => false,
         TplScope.Rejected => true,
         TplScope.Top => newline_after_prev_expr(skeleton, off, false),
-        TplScope.Hole { lo: hlo } => {
+        TplScope.Hole { lo: hlo, .. } => {
             if hlo >= off { false } else {
                 match slice_span(skeleton, hlo, off) {
                     .Some(seg) => newline_after_prev_expr_hole(seg),
@@ -613,7 +613,7 @@ priv enum AppliedTail {
 @derive(Copy)
 priv enum TplScope {
     Top
-    Hole { lo: u64 }
+    Hole { lo: u64, hi: u64 }
     InStringText
     Rejected
 }
@@ -723,7 +723,7 @@ priv fn enclosing_tpl_scope(tpl: str, off: u64) -> TplScope {
             }
         }
         if descended { continue }
-        if is_hole { return TplScope.Hole { lo: lo } }
+        if is_hole { return TplScope.Hole { lo: lo, hi: hi } }
         return TplScope.Top
     }
     TplScope.Rejected
@@ -943,7 +943,7 @@ priv fn guard_applied_nl_at(
         let tpl_off = abs_off - body_pre_len
         match enclosing_tpl_scope(tpl_view, tpl_off) {
             TplScope.InStringText => return true,
-            TplScope.Hole { lo: hlo } => {
+            TplScope.Hole { lo: hlo, .. } => {
                 let sbase = body_pre_len + hlo
                 if sbase == abs_off { return true }
                 if sbase < abs_off {
