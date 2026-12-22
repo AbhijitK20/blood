@@ -468,14 +468,13 @@ priv fn par_walked_step_in(
                 return WalkFileStep.Huge { fd: hfd, size, key: .None, existing_pos: 0 }
             },
             .Failed { code } => return WalkFileStep.Done { res: .Err(code) },
-            .Binary { at, stream } => {
+            .Binary { at, stream, bom_peek } => {
                 // Mirror `load_walked_in_dir` without re-reading the file: skip immediately when
-                // no complete pre-NUL line sits inside `HEAD_MAX` (or `at` falls in `[HEAD_MAX, READ_BLOCK)`),
-                // reuse `scratch` for pre-NUL prefix / `--binary` checks, and jump straight into
-                // 64 KiB streaming when `can_stream` holds.
+                // no complete line sits inside `BOM_PEEK`, reuse `scratch` for prefix / `--binary`
+                // checks, and jump straight into 64 KiB streaming when `can_stream` holds.
                 let can_stream: bool = stream || at >= READ_BLOCK
                 if !opts.binary && !can_stream {
-                    if !reports_walked_binary_prefix(opts, at) || line_begin(scratch.view_of(), at) == 0 {
+                    if !bom_peek || !reports_walked_binary_prefix(opts, at) || line_begin(scratch.view_of(), BOM_PEEK) == 0 {
                         return WalkFileStep.Done { res: .Ok(no_hit()) }
                     }
                     let shown: [u8] = shown_buf.view_of()

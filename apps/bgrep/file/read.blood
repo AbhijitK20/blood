@@ -19,6 +19,9 @@ pub const WALKED_WHOLE_MAX: u64 = 262144
 pub const CHUNK: u64 = 262144
 /// The warm single-read block (64 KiB), matching ripgrep's binary-detection buffer.
 pub const READ_BLOCK: u64 = 65536
+/// ripgrep's initial read length when checking a streamed file for a byte-order mark before
+/// filling its 64 KiB buffer. Complete lines ending here are searched before any later NUL.
+pub const BOM_PEEK: u64 = 3
 
 /// Where ripgrep's read buffer (grep-searcher `LineBuffer`) starts when the byte at `at` is read
 /// into it: the lines before that start are searched as text, and the whole buffer that receives
@@ -35,7 +38,7 @@ pub fn read_window_start(data: [u8], at: u64, peek: bool) -> u64 {
     let first: bool = peek
     loop {
         if end - start == cap { cap = cap * 3 }
-        let next: u64 = if first { 3 } else { start + cap }
+        let next: u64 = if first { BOM_PEEK } else { start + cap }
         first = false
         if next > at { return start }
         let lt: u64 = last_line_end(data[0..next], end)
@@ -402,7 +405,7 @@ pub fn Transcoder.read_decoded(
 /// What opening a file answered: a binary file (first NUL offset), a whole file in the buffer, an
 /// owned linear descriptor to stream (`Huge` or `HugeBom`), or the `errno` to report.
 pub linear enum Load {
-    Binary { at: u64, stream: bool = false },
+    Binary { at: u64, stream: bool = false, bom_peek: bool = true },
     Whole,
     Huge { fd: std.os.Fd, size: u64 },
     HugeBom { fd: std.os.Fd, size: u64, tc: Transcoder },
@@ -535,7 +538,7 @@ priv fn finish_read_transcoded_fd(
         .None => match binary_at {
             .Some(at) => {
                 std.os.close_quiet(move fd)
-                Load.Binary { at, stream: binary_stream }
+                Load.Binary { at, stream: binary_stream, bom_peek: false }
             },
             .None => if is_huge { Load.HugeBom { fd, size: 0, tc } } else { std.os.close_quiet(move fd); Load.Whole },
         },
@@ -738,7 +741,7 @@ priv fn read_lean_fd_body(move fd: std.os.Fd, mut into: std.bytes.Bytes, fast64:
                     }
                 } else {
                     std.os.close_quiet(move fd)
-                    Load.Binary { at, stream: at >= READ_BLOCK }
+                    Load.Binary { at, stream: at >= READ_BLOCK, bom_peek: !(tc.bom is .Utf8) }
                 }
             },
             .None => if stream_non_reg || huge_size >= whole_max || into.len() >= whole_max {
