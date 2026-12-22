@@ -530,9 +530,22 @@ priv fn diag_mismatch_clause(d: blood.Diag, names: SlotNames) -> Option<str> {
     let left = spell_ty(tys[tys.len() - 2], names)
     let right = spell_ty(tys[tys.len() - 1], names)
     match (left, right) {
-        (Option.Some(l), Option.Some(r)) => Option<str>.Some("expected `$l`, found `$r`")
+        (Option.Some(l), Option.Some(r)) => {
+            let hint = if d.code is blood.Code.TypeMismatch { number_fix(l, r) } else { "" }
+            Option<str>.Some("expected `$l`, found `$r`$hint")
+        }
         _ => Option<str>.None
     }
+}
+
+/// The conversion suffix turning a `from` numeric primitive into `want`, or `""` when unchanged
+/// or either side is not one of the ten built-in integer/float primitives.
+priv fn number_fix(want: str, from: str) -> str {
+    if want != from && is_number_name(want) && is_number_name(from) { ": convert it with `.to_$want()`" } else { "" }
+}
+
+priv fn is_number_name(name: str) -> bool {
+    name is "u8" | "u16" | "u32" | "u64" | "i8" | "i16" | "i32" | "i64" | "f32" | "f64"
 }
 
 /// "`callee` takes argument 2 by `move`, but this argument is `view`" from a
