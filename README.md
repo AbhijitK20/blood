@@ -8,7 +8,7 @@
 
 </div>
 
-<!-- launch-video -->
+https://github.com/user-attachments/assets/57507bdd-90f0-4909-9957-9301376fa681
 
 > [!WARNING]
 > **Blood is early pre-alpha and will change a lot, with no backward compatibility before 1.0.**
