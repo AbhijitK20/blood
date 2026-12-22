@@ -30,6 +30,29 @@ priv struct FillBuild {
     priv refused: bool = false
 }
 
+/// Append the template suffix after `start_si`/`start_at` as a complete rendered skeleton.
+priv fn append_rest_skel_suffix(mut buf: str, tpl: Template, start_si: u64, start_at: u64, break_sep: str) {
+    let cur_at = start_at
+    for rj in start_si..tpl.slots.len() {
+        let rs = tpl.slots[rj]
+        if rs.lo < cur_at { continue }
+        if cur_at <= rs.lo && rs.lo <= tpl.text.len
+            && std.text.is_char_boundary(tpl.text, cur_at)
+            && std.text.is_char_boundary(tpl.text, rs.lo) {
+            buf.push(tpl.text[cur_at..rs.lo])
+        }
+        match rs.fill {
+            Fill.Break => buf.push(break_sep),
+            Fill.Hole { .. } | Fill.Rest { .. } => buf.push(" 0 "),
+        }
+        cur_at = rs.hi
+    }
+    if cur_at <= tpl.text.len && std.text.is_char_boundary(tpl.text, cur_at)
+        && std.text.is_char_boundary(tpl.text, tpl.text.len) {
+        buf.push(tpl.text[cur_at..tpl.text.len])
+    }
+}
+
 /// Expand template slots into literal chunks and hole calls, applying statement separators,
 /// empty-rest trimming, and non-empty rest element splitting.
 priv fn fill_build_rest(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, tpl: Template, lo: u64, eol: str, exprs: Vec<std.meta.ExprNode>) -> Option<FillBuild> {
@@ -46,7 +69,7 @@ priv fn fill_build_rest(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, 
     let empty_rest_joins: Vec<(u64, u64)> = []
     let cur = ""
     let skel = ""
-    let refused_any = false
+    let break_sep = separator(body, lo, eol)
     let at: u64 = 0u64
     for si in 0..tpl.slots.len() {
         let s = tpl.slots[si]
@@ -60,8 +83,8 @@ priv fn fill_build_rest(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, 
         at = s.hi
         match s.fill {
             Fill.Break => {
-                cur.push(separator(body, lo, eol))
-                skel.push(separator(body, lo, eol))
+                cur.push(break_sep)
+                skel.push(break_sep)
             }
             Fill.Hole { name, slot: hole_slot, bare_arg, root, gt_lo, gt_hi, lhs_lo, lhs_hi, gt_wrapped, gt_no_struct, gt_ctor_may_true } => {
                 lits.push(cur)
@@ -77,29 +100,35 @@ priv fn fill_build_rest(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, 
                     if parts.len() == 0u64 {
                         let prev_len = cur.len()
                         let back_end = if tpl.text.contains("//") { trailing_comma_tpl_end(cur, lits.len(), chunk_tpl_lo, chunk_tpl_hi, chunk_lit, chunk_base) } else { 0u64 }
-                        let (trimmed, next_at, refused) = trim_empty_rest_scoped(move cur, skel, tpl.text, at, s.lo, back_end)
+                        let full_skel = ""
+                        full_skel.push(skel)
+                        let skel_off = skel.len
+                        append_rest_skel_suffix(mut full_skel, tpl, si + 1u64, at, break_sep)
+                        let (trimmed, next_at, refused) = trim_empty_rest_scoped(move cur, full_skel, skel_off, tpl.text, at, s.lo, back_end)
+                        if refused {
+                            return Option<FillBuild>.Some(FillBuild {
+                                lits: [], holes: [], fixed_vals: [], chunk_tpl_lo: [], chunk_tpl_hi: [],
+                                chunk_lit: [], chunk_base: [], empty_rest_joins: [], refused: true,
+                            })
+                        }
                         cur = trimmed
                         let join_lit = lits.len()
-                        if refused {
-                            refused_any = true
-                        } else {
-                            if cur.len() < prev_len {
-                                let drop = prev_len - cur.len()
-                                skel = slice_span(skel, 0u64, skel.len - drop) ?? ""
-                                trim_active_chunks(join_lit, cur.len(), mut chunk_tpl_lo, mut chunk_tpl_hi, mut chunk_lit, mut chunk_base)
-                            } else if cur.len() > prev_len {
-                                let added: str = slice_span(cur, prev_len, cur.len()) ?? ""
-                                skel.push(added)
-                                chunk_tpl_lo.push(at); chunk_tpl_hi.push(at + (cur.len() - prev_len)); chunk_lit.push(join_lit); chunk_base.push(prev_len)
-                            }
-                            while empty_rest_joins.len() > 0u64 {
-                                let last = empty_rest_joins.len() - 1u64
-                                let (jl, jo) = empty_rest_joins[last]
-                                if jl != join_lit || jo < cur.len() { break }
-                                let _ = empty_rest_joins.pop() ?? break
-                            }
-                            empty_rest_joins.push((join_lit, cur.len()))
+                        if cur.len() < prev_len {
+                            let drop = prev_len - cur.len()
+                            skel = slice_span(skel, 0u64, skel.len - drop) ?? ""
+                            trim_active_chunks(join_lit, cur.len(), mut chunk_tpl_lo, mut chunk_tpl_hi, mut chunk_lit, mut chunk_base)
+                        } else if cur.len() > prev_len {
+                            let added: str = slice_span(cur, prev_len, cur.len()) ?? ""
+                            skel.push(added)
+                            chunk_tpl_lo.push(at); chunk_tpl_hi.push(at + (cur.len() - prev_len)); chunk_lit.push(join_lit); chunk_base.push(prev_len)
                         }
+                        while empty_rest_joins.len() > 0u64 {
+                            let last = empty_rest_joins.len() - 1u64
+                            let (jl, jo) = empty_rest_joins[last]
+                            if jl != join_lit || jo < cur.len() { break }
+                            let _ = empty_rest_joins.pop() ?? break
+                        }
+                        empty_rest_joins.push((join_lit, cur.len()))
                         at = next_at
                     } else {
                         let has_prefix = for pi in 0..parts.len() { if parts[pi].prefix != "" { break true } } else { false }
@@ -145,7 +174,7 @@ priv fn fill_build_rest(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, 
     Option<FillBuild>.Some(FillBuild {
         lits: lits, holes: holes, fixed_vals: fixed_vals,
         chunk_tpl_lo: chunk_tpl_lo, chunk_tpl_hi: chunk_tpl_hi, chunk_lit: chunk_lit, chunk_base: chunk_base,
-        empty_rest_joins: empty_rest_joins, refused: refused_any,
+        empty_rest_joins: empty_rest_joins, refused: false,
     })
 }
 
@@ -519,7 +548,10 @@ priv fn fill_with(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, tpl: T
                     let hits = query_consumer_before_offsets(tpl_rendered, elig_queries)
                     for ei in 0..elig_queries.len() {
                         match hits[ei] {
-                            ConsumerHit.Rejected => return Option<str>.None
+                            ConsumerHit.Rejected => {
+                                interp.stmt_head_refused = true
+                                return Option<str>.None
+                            }
                             ConsumerHit.Yes { last_end: last_end_rel } => {
                                 let q = elig_queries[ei]
                                 let blocked = sorted_has_in_range(close_pos, last_end_rel, q, true, true)
@@ -561,6 +593,10 @@ priv fn fill_with(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, tpl: T
         let rest_queries: Vec<u64> = []
         for ji in 0..empty_rest_joins.len() {
             let pos = rest_positions[ji]
+            if pos > out.len || !std.text.is_char_boundary(out, pos) {
+                interp.stmt_head_refused = true
+                return Option<str>.None
+            }
             let lp = skip_trivia_fwd(out, pos, out.len)
             if lp < out.len {
                 let rb = out.byte(lp)
@@ -577,7 +613,7 @@ priv fn fill_with(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, tpl: T
                             interp.stmt_head_refused = true
                             return Option<str>.None
                         }
-                        EmptyRestJoinLeft.Check { left_code, gap_lo } => {
+                        EmptyRestJoinLeft.Check { left_code, gap_lo, after_lbracket } => {
                             let right_seg = match slice_span_or_empty(out, lp, out.len) {
                                 .Some(v) => v,
                                 .None => {
@@ -591,6 +627,8 @@ priv fn fill_with(body: str, spans: Vec<blood.ingest.ExprSpan>, hit: Hit, tpl: T
                             }
                             let conflicts = starts_line_continuation_for(right_seg, false)
                                 || needs_paste_parens_lr(0u8, out, gap_lo, "", left_code, false)
+                                || (after_lbracket && starts_with_word_at(right_seg, 0u64, right_seg.len, "for")
+                                    && empty_rest_is_single_expr(left_code))
                             if conflicts {
                                 interp.stmt_head_refused = true
                                 return Option<str>.None

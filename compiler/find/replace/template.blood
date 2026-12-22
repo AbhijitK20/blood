@@ -929,13 +929,18 @@ priv fn empty_rest_lexed_last_sep(toks: Vec<blood.LexToken>) -> Option<bool> {
 }
 
 /// Classify whether the last meaningful token of the rendered enclosing-scope skeleton is an
-/// opener or separator. Prefix skeletons may stop inside an unclosed string/hole prefix; an
-/// unknown scope returns `Option.None` so callers fail closed.
-priv fn empty_rest_prev_sep_from_skel(skel: str) -> Option<bool> {
-    if skel.len == 0u64 { return Option.Some(true) }
-    match enclosing_tpl_scope(skel, skel.len) {
+/// opener or separator. The complete skeleton is classified at `off`; an unknown scope returns
+/// `Option.None` so callers fail closed.
+priv fn empty_rest_prev_sep_from_skel(skel: str, off: u64) -> Option<bool> {
+    if off > skel.len || !std.text.is_char_boundary(skel, off) { return Option.None }
+    match enclosing_tpl_scope(skel, off) {
         TplScope.Top => {
-            let lexed: Option<Vec<blood.LexToken>> = try { Option.Some(blood.parse_lex(skel)?) } catch {
+            if off == 0u64 { return Option.Some(true) }
+            let seg = match slice_span_or_empty(skel, 0u64, off) {
+                .Some(v) => v,
+                .None => return Option.None,
+            }
+            let lexed: Option<Vec<blood.LexToken>> = try { Option.Some(blood.parse_lex(seg)?) } catch {
                 blood.Rejected { .. } => Option.None
             }
             match lexed {
@@ -943,8 +948,8 @@ priv fn empty_rest_prev_sep_from_skel(skel: str) -> Option<bool> {
                 .None => Option.None,
             }
         }
-        TplScope.Hole { lo } if lo <= skel.len => {
-            let seg = match slice_span_or_empty(skel, lo, skel.len) {
+        TplScope.Hole { lo } if lo <= off => {
+            let seg = match slice_span_or_empty(skel, lo, off) {
                 .Some(v) => v,
                 .None => return Option.None,
             }
@@ -962,8 +967,18 @@ priv fn empty_rest_prev_sep_from_skel(skel: str) -> Option<bool> {
 
 priv enum EmptyRestJoinLeft {
     Skip
-    Check { left_code: str, gap_lo: u64 }
+    Check { left_code: str, gap_lo: u64, after_lbracket: bool }
     Reject
+}
+
+/// Whether `code` parses as one complete expression. Lex or parse rejection fails closed.
+priv fn empty_rest_is_single_expr(code: str) -> bool {
+    let toks: Vec<blood.LexToken> = try { blood.parse_lex_hole(code)? } catch { blood.Rejected { .. } => return true }
+    let tree = blood.Surface { ns: "", items: [], exprs: [], types: [], pats: [] }
+    let c = blood.ParseCursor { tokens: toks, pos: 0u64, quote_depth: 0u32, pattern: false }
+    let _ = try { blood.parse_expr(mut c, mut tree)? } catch { blood.Rejected { .. } => return true }
+    while c.pos < c.tokens.len() && c.tokens[c.pos].kind is blood.Tok.Doc { c.pos = c.pos + 1u64 }
+    c.pos >= c.tokens.len() || c.tokens[c.pos].kind is blood.Tok.End
 }
 
 priv fn empty_rest_left_info_from_tokens(src: str, scope_lo: u64, toks: Vec<blood.LexToken>) -> EmptyRestJoinLeft {
@@ -975,6 +990,7 @@ priv fn empty_rest_left_info_from_tokens(src: str, scope_lo: u64, toks: Vec<bloo
     let idx = last_idx
     let depth: u64 = 0u64
     let start_idx: u64 = 0u64
+    let after_lbracket = false
     let stopped = false
     while !stopped {
         let kind = toks[idx].kind
@@ -983,6 +999,7 @@ priv fn empty_rest_left_info_from_tokens(src: str, scope_lo: u64, toks: Vec<bloo
         } else if empty_rest_tok_is_opener(kind) {
             if depth == 0u64 {
                 start_idx = idx + 1u64
+                after_lbracket = kind is blood.Tok.Punct { p: blood.Punct.LBracket }
                 stopped = true
             } else {
                 depth = depth - 1u64
@@ -1003,7 +1020,7 @@ priv fn empty_rest_left_info_from_tokens(src: str, scope_lo: u64, toks: Vec<bloo
         .Some(v) => v,
         .None => return EmptyRestJoinLeft.Reject,
     }
-    EmptyRestJoinLeft.Check { left_code: code, gap_lo: scope_lo + hi }
+    EmptyRestJoinLeft.Check { left_code: code, gap_lo: scope_lo + hi, after_lbracket: after_lbracket }
 }
 
 priv fn empty_rest_left_join_info(out: str, pos: u64) -> EmptyRestJoinLeft {
@@ -1041,7 +1058,7 @@ priv fn empty_rest_left_join_info(out: str, pos: u64) -> EmptyRestJoinLeft {
 
 /// Remove an exposed left or right empty-rest comma using the rendered prefix `skel` for
 /// enclosing-scope classification; unknown prefixes return `refused = true`.
-priv fn trim_empty_rest_scoped(move out: str, skel: str, text: str, at: u64, rest_lo: u64, back_tpl_end: u64) -> (str, u64, bool) {
+priv fn trim_empty_rest_scoped(move out: str, skel: str, skel_off: u64, text: str, at: u64, rest_lo: u64, back_tpl_end: u64) -> (str, u64, bool) {
     let prev = loop (i: u64 = out.len) { if i > 0u64 && is_ascii_ws(out.byte(i - 1u64)) { continue(i - 1u64) } else { break i } }
     let in_comment = back_tpl_end > 0u64 && back_tpl_end <= text.len
         && std.text.is_char_boundary(text, back_tpl_end)
@@ -1057,12 +1074,7 @@ priv fn trim_empty_rest_scoped(move out: str, skel: str, text: str, at: u64, res
         }
     }
     if next < text.len && text.byte(next) == ',' {
-        let prev_sep_opt: Option<bool> = if has_left_comma {
-            Option.Some(true)
-        } else {
-            empty_rest_prev_sep_from_skel(skel)
-        }
-        let prev_sep = match prev_sep_opt {
+        let prev_sep = match empty_rest_prev_sep_from_skel(skel, skel_off) {
             .Some(v) => v,
             .None => return (out, at, true),
         }
@@ -1079,7 +1091,9 @@ priv fn trim_empty_rest_scoped(move out: str, skel: str, text: str, at: u64, res
 priv fn trim_empty_rest(move out: str, text: str, at: u64, rest_lo: u64, back_tpl_end: u64) -> (str, u64) {
     let skel = ""
     skel.push(out)
-    let (trimmed, next_at, _refused) = trim_empty_rest_scoped(move out, skel, text, at, rest_lo, back_tpl_end)
+    let skel_off = skel.len
+    if at <= text.len && std.text.is_char_boundary(text, at) { skel.push(text[at..text.len]) }
+    let (trimmed, next_at, _refused) = trim_empty_rest_scoped(move out, skel, skel_off, text, at, rest_lo, back_tpl_end)
     (trimmed, next_at)
 }
 

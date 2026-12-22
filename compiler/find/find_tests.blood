@@ -5587,12 +5587,14 @@ test "trim_empty_rest skips commas inside line comments and trims commas after s
     assert b5 == "foo(\"// ,\"" && a5 == 12u64
     let (b6, a6) = trim_empty_rest("foo(a, // ,", "foo(a, // ,, b)", 11u64, 11u64, 12u64)
     assert b6 == "foo(a, // ," && a6 == 11u64
-    assert empty_rest_prev_sep_from_skel("foo(") == Option.Some(true)
-    assert empty_rest_prev_sep_from_skel("foo(a") == Option.Some(false)
-    assert empty_rest_prev_sep_from_skel("foo(a, // , \n") == Option.Some(true)
-    assert empty_rest_prev_sep_from_skel("foo(a // , \n") == Option.Some(false)
-    assert empty_rest_prev_sep_from_skel("\"$${foo(") == Option.Some(true)
-    assert empty_rest_prev_sep_from_skel("\"$${foo(a") == Option.Some(false)
+    assert empty_rest_prev_sep_from_skel("foo(", 4u64) == Option.Some(true)
+    assert empty_rest_prev_sep_from_skel("foo(a", 5u64) == Option.Some(false)
+    assert empty_rest_prev_sep_from_skel("foo(a, // , \n", 13u64) == Option.Some(true)
+    assert empty_rest_prev_sep_from_skel("foo(a // , \n", 12u64) == Option.Some(false)
+    assert empty_rest_prev_sep_from_skel("\"$${foo(}\"", 7u64) == Option.Some(true)
+    assert empty_rest_prev_sep_from_skel("\"$${foo(a}\"", 8u64) == Option.Some(false)
+    assert empty_rest_prev_sep_from_skel("\"$${foo(", 7u64) == Option.None
+    assert empty_rest_prev_sep_from_skel("\"\\q$${foo(, b)}\"", 9u64) == Option.None
     assert empty_rest_next_separator_at("f(a, )", 4u64, 4u64)
     assert empty_rest_next_separator_at("f(a, , b)", 4u64, 4u64)
     assert !empty_rest_next_separator_at("f(a, - b)", 4u64, 4u64)
@@ -7275,7 +7277,9 @@ test "find replace classifies template hole scope newline boundaries" {
     assert newline_after_prev_expr_scoped("\"$${x\n 0 }\"", 5u64)
     assert !newline_after_prev_expr_scoped("\"$${x 0 }\"", 4u64)
     assert !newline_after_prev_expr_scoped("\"abc\"", 2u64)
-    assert !newline_after_prev_expr_scoped("\"$${1", 4u64)
+    assert newline_after_prev_expr_scoped("\"$${1", 4u64)
+    assert newline_after_prev_expr_scoped("\"\\q$${1", 6u64)
+    assert newline_after_prev_expr_scoped("\"$${1 // }\n", 10u64)
     let bad_tpl = "\"$${1 \\q"
     assert newline_after_prev_expr_scoped(bad_tpl, bad_tpl.len)
 }
@@ -7466,6 +7470,80 @@ test "find replace preserves newline gaps in comma-less empty-rest joins" {
     let v5_r = parse_expr_root("app.f(return\n\n(1))")?
     let .Some(v5_args) = call_or_dot_args(v5_r.tree, v5_r.id) else { assert false; return }
     assert v5_args.len() == 2u64
+}
+
+test "find replace refuses comma-less for joins after first list items" {
+    let v_src = "fn t(a: i64) { app.wrap() }"
+    let (f1_out, f1_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[a\n..$$xs\nfor x in 0..1 { break x } else { 0 }]")?
+    assert f1_u == 1u32 && f1_out == v_src
+    let (f2_out, f2_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[a +\n1\n..$$xs\nfor x in 0..1 { break x } else { 0 }]")?
+    assert f2_u == 1u32 && f2_out == v_src
+    let (f3_out, f3_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "\"$${[a\n..$$xs\nfor x in 0..1 { break x } else { 0 }]}\"")?
+    assert f3_u == 1u32 && f3_out == v_src
+    let (c1_out, c1_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[a,\n..$$xs\nfor x in 0..1 { break x } else { 0 }]")?
+    assert c1_u == 0u32
+    let (c1_t, c1_root) = parse_fn_surface(c1_out)?
+    assert match c1_t.exprs[c1_root.index()].kind {
+        blood.SurfaceExprKind.List { items } => items.len() == 2u64
+            && (c1_t.exprs[items[1u64].index()].kind is blood.SurfaceExprKind.For { .. })
+        _ => false
+    }
+    let (c2_out, c2_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[z, a\n..$$xs\nfor x in 0..1 { break x } else { 0 }]")?
+    assert c2_u == 0u32
+    let (c2_t, c2_root) = parse_fn_surface(c2_out)?
+    assert match c2_t.exprs[c2_root.index()].kind {
+        blood.SurfaceExprKind.List { items } => items.len() == 3u64
+            && (c2_t.exprs[items[2u64].index()].kind is blood.SurfaceExprKind.For { .. })
+        _ => false
+    }
+    let (c3_out, c3_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "[z\na\n..$$xs\nfor x in 0..1 { break x } else { 0 }]")?
+    assert c3_u == 0u32
+    let (c3_t, c3_root) = parse_fn_surface(c3_out)?
+    assert match c3_t.exprs[c3_root.index()].kind {
+        blood.SurfaceExprKind.List { items } => items.len() == 3u64
+            && (c3_t.exprs[items[2u64].index()].kind is blood.SurfaceExprKind.For { .. })
+        _ => false
+    }
+    let (c4_out, c4_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "app.f(a\n..$$xs\nfor x in 0..1 { break x } else { 0 })")?
+    assert c4_u == 0u32
+    let (c4_t, c4_root) = parse_fn_surface(c4_out)?
+    let .Some(c4_args) = call_or_dot_args(c4_t, c4_root) else { assert false; return }
+    assert c4_args.len() == 2u64
+    assert c4_t.exprs[c4_args[1u64].value.index()].kind is blood.SurfaceExprKind.For { .. }
+}
+
+test "find replace counts rejected open-paren consumers as unmapped" {
+    let p3_src = "fn t() { app.wrap(.A, app.f(1 // note\n))\napp.g() }"
+    let p3 = plan(Scope.of([wrap_find_def(), app_g_find_def(), resolve_find_fn(1u64, p3_src)?]), [
+        Rule { pattern: "app.wrap($$x, $$y)", into: Into.Each { to: "f(a < b, c > $$x, \"$${$$y}\")" }, paths: ["r2_1.blood"] },
+        Rule { pattern: "app.g()", into: Into.Each { to: "1" }, paths: ["r2_1.blood"] },
+    ], .None)?
+    assert p3.unmapped == 1u32 && p3.edits.len() == 1u64
+    assert p3.edits[0u64].after == "1"
+    let p3_out = apply_plan_edits(p3_src, p3)
+    assert p3_out == "fn t() { app.wrap(.A, app.f(1 // note\n))\n1 }"
+}
+
+test "find replace scopes block strings and escaped-tag strings" {
+    let v_src = "fn t(b: i64) { app.wrap() }"
+    let (blk_out, blk_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "\"\"\"\n$${app.f(..$$xs, b)}\n\"\"\"")?
+    assert blk_u == 0u32 && blk_out == "fn t(b: i64) { \"\"\"\n$${app.f(b)}\n\"\"\" }"
+    let _ = blood.parse(blk_out)?
+    let (tb_out, tb_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "sql\"\"\"\n$${app.f(..$$xs, b)}\n\"\"\"")?
+    assert tb_u == 0u32 && tb_out == "fn t(b: i64) { sql\"\"\"\n$${app.f(b)}\n\"\"\" }"
+    let _ = blood.parse(tb_out)?
+    let (rb_out, rb_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "r#b\"$${app.f(..$$xs, b)}\"")?
+    assert rb_u == 0u32 && rb_out == "fn t(b: i64) { r#b\"$${app.f(b)}\" }"
+    let _ = blood.parse(rb_out)?
+    let (rc_out, rc_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "r#c\"$${app.f(..$$xs, b)}\"")?
+    assert rc_u == 0u32 && rc_out == "fn t(b: i64) { r#c\"$${app.f(b)}\" }"
+    let _ = blood.parse(rc_out)?
+    let (rr_out, rr_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "r#r\"$${app.f(..$$xs, b)}\"")?
+    assert rr_u == 0u32 && rr_out == "fn t(b: i64) { r#r\"$${app.f(b)}\" }"
+    let _ = blood.parse(rr_out)?
+    let (pair_out, pair_u) = plan_resolved_out(v_src, "app.wrap(..$$xs)", "app.pair(r#r\"\\\"\", \"$${app.f(..$$xs, b)}\")")?
+    assert pair_u == 0u32 && pair_out == "fn t(b: i64) { app.pair(r#r\"\\\"\", \"$${app.f(b)}\") }"
+    let _ = blood.parse(pair_out)?
 }
 
 test "find replace rejects whitespace-only interpolation holes and counts rejected consumers" {

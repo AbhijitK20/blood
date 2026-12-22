@@ -666,7 +666,7 @@ priv fn find_trailing_applied_nl(text: str, lim: u64, extra_nl: bool, in_hole: b
 /// Locate the innermost lexical container of `off` in the complete rendered template `tpl`.
 /// Mirrors [[query_consumer_before_offsets]]'s iterative quoted-token and `StringPiece.Expr`
 /// descent, accepting `hlo <= off <= hhi` when the expression scope strictly shrinks.
-priv fn enclosing_tpl_scope_complete(tpl: str, off: u64) -> TplScope {
+priv fn enclosing_tpl_scope(tpl: str, off: u64) -> TplScope {
     if off > tpl.len { return TplScope.Rejected }
     let lo: u64 = 0u64
     let hi = tpl.len
@@ -727,125 +727,6 @@ priv fn enclosing_tpl_scope_complete(tpl: str, off: u64) -> TplScope {
         return TplScope.Top
     }
     TplScope.Rejected
-}
-
-/// Classify an unclosed rendered prefix at its end: track ordinary string and interpolation-hole
-/// nesting so a prefix cut inside an open `"${...` hole reports that hole, while string text is
-/// `InStringText` and a prefix with no open scope fails closed.
-priv fn enclosing_tpl_scope_partial(tpl: str) -> TplScope {
-    let bytes: [u8] = tpl
-    let n = bytes.len
-    let stack: Vec<u64> = []
-    let starts: Vec<u64> = []
-    let i: u64 = 0u64
-    while i < n {
-        let in_string = stack.len() > 0u64 && stack[stack.len() - 1u64] == 0u64
-        let b = bytes[i]
-        if in_string {
-            if b == 92u8 {
-                if i + 1u64 >= n { return TplScope.Rejected }
-                i = i + 2u64
-                continue
-            }
-            if b == 36u8 && i + 1u64 < n {
-                let b1 = bytes[i + 1u64]
-                if b1 == 36u8 { i = i + 2u64; continue }
-                if b1 == 123u8 {
-                    stack.push(1u64)
-                    starts.push(i + 2u64)
-                    i = i + 2u64
-                    continue
-                }
-            }
-            if b == 34u8 {
-                let _ = stack.pop() ?? break
-                let _ = starts.pop() ?? break
-                i = i + 1u64
-                continue
-            }
-            i = i + 1u64
-            continue
-        }
-        if b == 47u8 && i + 1u64 < n && bytes[i + 1u64] == 47u8 {
-            i = i + 2u64
-            while i < n && bytes[i] != 10u8 && bytes[i] != 13u8 { i = i + 1u64 }
-            continue
-        }
-        let at_word_start = i == 0u64 || !blood.lex_word_byte(bytes[i - 1u64])
-        if b == 39u8 {
-            let ce: Option<u64> = try { Option.Some(blood.string_token_end(tpl, i, 39u8)?) } catch { blood.Rejected { .. } => Option.None }
-            match ce {
-                .Some(end) => { i = end; continue }
-                .None => return TplScope.Rejected,
-            }
-        }
-        if at_word_start && b == 114u8 && blood.raw_string_quote(bytes, i) != 0u64 {
-            let re: Option<u64> = try { Option.Some(blood.raw_string_scan_end(bytes, i)?) } catch { blood.Rejected { .. } => Option.None }
-            match re {
-                .Some(end) => { i = end; continue }
-                .None => return TplScope.Rejected,
-            }
-        }
-        if at_word_start && b == 98u8 && i + 1u64 < n && bytes[i + 1u64] == 34u8 {
-            let be: Option<u64> = try { Option.Some(blood.bytes_scan_end(bytes, i)?) } catch { blood.Rejected { .. } => Option.None }
-            match be {
-                .Some(end) => { i = end; continue }
-                .None => return TplScope.Rejected,
-            }
-        }
-        if at_word_start && b == 99u8 && i + 1u64 < n && bytes[i + 1u64] == 34u8 {
-            let cse: Option<u64> = try { Option.Some(blood.cstr_scan_end(bytes, i)?) } catch { blood.Rejected { .. } => Option.None }
-            match cse {
-                .Some(end) => { i = end; continue }
-                .None => return TplScope.Rejected,
-            }
-        }
-        if b == 34u8 {
-            if i + 2u64 < n && bytes[i + 1u64] == 34u8 && bytes[i + 2u64] == 34u8 {
-                let fr: Option<u64> = try { let f = blood.string_frame(tpl, i)?; Option.Some(f.end) } catch { blood.Rejected { .. } => Option.None }
-                match fr {
-                    .Some(end) => { i = end; continue }
-                    .None => return TplScope.Rejected,
-                }
-            }
-            stack.push(0u64)
-            starts.push(i)
-            i = i + 1u64
-            continue
-        }
-        if stack.len() > 0u64 {
-            let top = stack.len() - 1u64
-            if b == 123u8 {
-                stack[top] = stack[top] + 1u64
-                i = i + 1u64
-                continue
-            }
-            if b == 125u8 {
-                if stack[top] > 1u64 {
-                    stack[top] = stack[top] - 1u64
-                } else {
-                    let _ = stack.pop() ?? break
-                    let _ = starts.pop() ?? break
-                }
-                i = i + 1u64
-                continue
-            }
-        }
-        i = i + 1u64
-    }
-    if stack.len() == 0u64 { return TplScope.Rejected }
-    let top = stack.len() - 1u64
-    if stack[top] == 0u64 { return TplScope.InStringText }
-    TplScope.Hole { lo: starts[top] }
-}
-
-priv fn enclosing_tpl_scope(tpl: str, off: u64) -> TplScope {
-    let complete = enclosing_tpl_scope_complete(tpl, off)
-    if complete is TplScope.Rejected && off == tpl.len {
-        let partial = enclosing_tpl_scope_partial(tpl)
-        if !(partial is TplScope.Rejected) { return partial }
-    }
-    complete
 }
 
 priv fn slice_span_or_empty(s: str, lo: u64, hi: u64) -> Option<str> {
