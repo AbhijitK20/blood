@@ -1006,24 +1006,28 @@ test "fast_delete inline class-count decrement matches slow path across widths, 
             assert fd_delete_class_slots(fast.session.facts, tbl, pri, tid, 42i64, res_rec, mut slots) == -1i32
             let wide_rec: [u8; 10] = [10u8, 0u8, 8u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
             assert fd_delete_class_slots(fast.session.facts, tbl, pri, tid, 42i64, wide_rec, mut slots) == -1i32
-            let text_rec: [u8; 7] = [5u8, 0u8, 16u8, 8u8, 0u8, 104u8, 105u8]
+            let text_rec: [u8; 7] = [5u8, 0u8, 17u8, 8u8, 0u8, 104u8, 105u8]
             assert fd_delete_class_slots(fast.session.facts, tbl, pri, tid, 42i64, text_rec, mut slots) == -1i32
         } else {
             assert false
         }
-        // Verify equal-size in-place UPDATE on a live cached leaf strips LC_HAS_FB via tr_lc_update.
+        // Verify equal-size in-place UPDATE (int32 -> int32) on a live cached leaf retains
+        // known_free while clearing LC_HAS_FB.
         let leaf_idx = LC_SLOTS
+        let before_page = 0u32
+        let before_free = 0u32
         for i in 0u64..fast.session.tree.lc_entries.len() {
             let e = fast.session.tree.lc_entries[i]
             if e.gen == fast.session.tree.lc_gen && e.free_bytes != LC_NO_FREE && (e.free_bytes & LC_HAS_FB) != 0u32 {
-                leaf_idx = i; break
+                leaf_idx = i; before_page = e.page; before_free = e.free_bytes; break
             }
         }
         assert leaf_idx < LC_SLOTS
-        w8_exec_args(mut fast, "UPDATE t SET a = ?2 WHERE id = ?1", [OwnedVal.Int(11i64), OwnedVal.Int(1000000i64)])?
-        w8_exec_args(mut slow, "UPDATE t SET a = ?2 WHERE id = ?1", [OwnedVal.Int(11i64), OwnedVal.Int(1000000i64)])?
+        w8_exec_args(mut fast, "UPDATE t SET a = ?2 WHERE id = ?1", [OwnedVal.Int(11i64), OwnedVal.Int(1_000_000_000i64)])?
+        w8_exec_args(mut slow, "UPDATE t SET a = ?2 WHERE id = ?1", [OwnedVal.Int(11i64), OwnedVal.Int(1_000_000_000i64)])?
         let after_upd = fast.session.tree.lc_entries[leaf_idx]
-        assert after_upd.free_bytes == LC_NO_FREE || (after_upd.free_bytes & LC_HAS_FB) == 0u32
+        assert after_upd.gen == fast.session.tree.lc_gen && after_upd.page == before_page
+        assert after_upd.free_bytes == (before_free & LC_FREE_MASK)
         assert w8_evidence_eq(fast.session.facts, slow.session.facts)
         // Verify SAVEPOINT / ROLLBACK TO parity both before and after rollback (rows 12, 13, 14 survive rollback).
         let _ = fast.exec("SAVEPOINT sp1")?
