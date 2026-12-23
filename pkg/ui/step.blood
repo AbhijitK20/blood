@@ -647,7 +647,11 @@ fn step_end_draw<Msg>(mut w: Scene<Msg>, kind: ui.engine.FrameKind) {
     w.slab.v.clear_simple_field_rollback()
     w.staged = false
     w.staged_measure_dropped = false
+    let had_drag = w.eph.drag is .Some(_)
     let _ = w.release_unmounted()
+    if had_drag && w.eph.drag is .None {
+        w.sync_pending_input_leave(ui.engine.pick_published_hover_control(w, w.eph.pointer_x, w.eph.pointer_y))
+    }
     if w.slab.v.reads_hover && w.eph.hover != w.slab.v.hovered {
         w.pending = w.pending.join(ui.engine.FrameKind.Rebuild { cause: hover_cause(w) })
     }
@@ -909,6 +913,7 @@ struct StepCtx {
 priv const STEP_FLAG_HOVER_ONLY: u8 = 1u8
 priv const STEP_FLAG_FULLSCREEN: u8 = 2u8
 const STEP_FLAG_NEED_DRAW: u8 = 4u8
+priv const STEP_FLAG_HAD_DRAG: u8 = 8u8
 
 /// Internal to `pkg/ui`: runs the pre-draw prologue of a frame step.
 fn step_begin<Msg, S: ui.engine.Backend>(mut w: ui.Scene<Msg>, mut shell: S) -> StepCtx {
@@ -962,6 +967,7 @@ fn step_begin<Msg, S: ui.engine.Backend>(mut w: ui.Scene<Msg>, mut shell: S) -> 
     let flags: u8 = (if hover_only { STEP_FLAG_HOVER_ONLY } else { 0u8 })
         | (if did_fullscreen { STEP_FLAG_FULLSCREEN } else { 0u8 })
         | (if need_draw { STEP_FLAG_NEED_DRAW } else { 0u8 })
+        | (if w.eph.drag is .Some(_) { STEP_FLAG_HAD_DRAG } else { 0u8 })
     StepCtx { kind, flags }
 }
 
@@ -1382,6 +1388,9 @@ priv fn Scene.step_finish_ops<Msg, S: ui.engine.Backend, T: ui.engine.TextSystem
         if w.auto_confirm {
             let prev_stamp = w.latch.routes().stamp
             w.routing.publish(mut w.latch)
+            if (ctx.flags & STEP_FLAG_HAD_DRAG) != 0u8 && w.eph.drag is .None {
+                w.sync_pending_input_leave(ui.engine.pick_published_hover_control(w, w.eph.pointer_x, w.eph.pointer_y))
+            }
             w.refresh_input_focused_rect(w.latch.routes().stamp != prev_stamp && !w.staged)
             if !fast_hover && !w.eph.hover.is_none() && w.latch.routes().stamp != prev_stamp && w.control(w.eph.hover) is .None {
                 if w.eph.hover_to(ui.Id.none()) {
@@ -2056,7 +2065,7 @@ priv fn leave_if_outside_hover<Msg>(mut d: InputDriver, mut w: ui.Scene<Msg>, x:
     if input_handler_at(w, x, y) != .Some(prev) {
         queue_input_leave(mut d, mut w, prev)
     } else if w.routing.pointer_frozen {
-        ui.sync_pending_input_leave_uncaptured(mut w, pick_published_hover_control(w, x, y))
+        ui.sync_pending_input_leave_uncaptured(mut w, pick_published_control(w, x, y))
     } else {
         clear_pending_leave_for(mut w, prev)
     }
@@ -2075,7 +2084,7 @@ priv fn pick_published_control<Msg>(w: ui.Scene<Msg>, x: f32, y: f32) -> Option<
     if ui.authority.admit(w.authority, p) is .Some(_) { .Some(p) } else { .None }
 }
 
-priv fn pick_published_hover_control<Msg>(w: ui.Scene<Msg>, x: f32, y: f32) -> Option<ui.authority.Pick> {
+fn pick_published_hover_control<Msg>(w: ui.Scene<Msg>, x: f32, y: f32) -> Option<ui.authority.Pick> {
     if w.eph.pointer is .Hovers && x >= 0.0 && y >= 0.0 {
         pick_published_control(w, x, y)
     } else {
@@ -3174,7 +3183,9 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
         }
         .AfterDraw => {
             d.flags = d.flags & (255u8 ^ DRV_KEEP_EDIT)
+            let had_drag = w.eph.drag is .Some(_)
             ui.finish_refresh_live(mut w)
+            arm_leave_if_drag_cleared(mut d, mut w, had_drag)
             if (d.input_flags & INP_PROV_FOCUS_COMMIT) != 0u8 {
                 d.input_flags = d.input_flags & (255u8 ^ (INP_PROV_FOCUS_SET | INP_PROV_FOCUS_COMMIT))
                 d.prev_input_focused = .None
@@ -3217,7 +3228,9 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             .Done
         }
         .AfterUpDraw => {
+            let had_drag = w.eph.drag is .Some(_)
             ui.finish_refresh_live(mut w)
+            arm_leave_if_drag_cleared(mut d, mut w, had_drag)
             if ui.pop_next_send(mut w, d.floor) is .Some(next) {
                 return .On { msg: move next }
             }
@@ -3230,7 +3243,9 @@ fn InputDriver.after_draw<Msg: std.Clone>(mut d: InputDriver, mut w: ui.Scene<Ms
             .Done
         }
         .AfterTickDraw => {
+            let had_drag = w.eph.drag is .Some(_)
             ui.finish_refresh_live(mut w)
+            arm_leave_if_drag_cleared(mut d, mut w, had_drag)
             if ui.pop_next_send(mut w, d.floor) is .Some(next) {
                 return .On { msg: move next }
             }

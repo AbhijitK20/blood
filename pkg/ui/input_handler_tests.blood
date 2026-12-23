@@ -79,6 +79,12 @@ priv fn app_on(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Ms
     cmds
 }
 
+priv fn app_on_hide_drag(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Drag { .. } { s.hide_b = true }
+    apply_msg(mut s, msg.clone())
+    cmds
+}
+
 priv fn respond(mode: u8, src: u8, move e: ui.InputEvent) -> ui.Reply<Msg> {
     let down = e.kind is .Down { .. }
     let up = e.kind is .Up { .. }
@@ -317,7 +323,9 @@ priv fn draw_app(s: App, mut v: ui.View<Msg>) {
             v.scroll("sc", ui.Box { w: .Fixed(200.0), h: .Fixed(80.0) }, |mut v| {
                 v.col("inner", ui.Box { w: .Fixed(200.0), h: .Fixed(280.0) }, |mut v| {
                     v.col("A", ui.Box { w: .Fixed(200.0), h: .Fixed(60.0) }, |mut v| {
-                        v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { .Some(.Drag { ev }) })
+                        if !s.hide_b {
+                            v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { .Some(.Drag { ev }) })
+                        }
                         v.text("at", "A", ui.StyleId.none())
                     })
                     v.on_input(|move e| respond(mode, 1u8, move e))
@@ -2782,7 +2790,6 @@ test "touch MoveHover spares hover, frozen same-target Down syncs leave, and mid
 
     // Frozen same-target left Down during an active drag reconciles pending leave.
     let app_g = App { layout: 26u8, mode: 10u8 }
-    assert app_g.mode == 10u8 && app_g.layout == 26u8
     let wg = ui.Scene.open<Msg>(64u64, 220.0, 160.0)
     wg.prefer(.Instant)
     let _ = wg.step_with(app_g, mut sh, text, app_draw)
@@ -2902,7 +2909,6 @@ test "mid-drag release reconciles leave only for a hovering pointer on live cont
 
     // Unaccepted right Down on B returning Pass seeds pending leave; Up over B drains Leave once.
     let app_d = App { layout: 26u8, mode: 10u8 }
-    assert app_d.mode == 10u8
     let wd = ui.Scene.open<Msg>(64u64, 220.0, 160.0)
     wd.prefer(.Instant)
     let _ = wd.step_with(app_d, mut sh, text, app_draw)
@@ -2990,6 +2996,67 @@ test "mid-drag release reconciles leave only for a hovering pointer on live cont
     wg.eph.pointer = .Touches { serial: 99u64 }
     let _ = wg.input_serial_with(mut app_g, .Up { x: axg, y: ayg }, 10u64, app_draw, app_on)
     assert !wg.is_dragging() && count_ev(app_g, 1u8, 4u8) == 1u64 && wg.eph.input_hover is .None
+}
+
+test "removing on_drag during Move or step_with reconciles input leave and frozen Touches Down spares it" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let a_path = ui.key("root").child("sc").child("inner").child("A")
+
+    // Removing on_drag during Move via a real redraw emits Leave once while on_input stays alive.
+    let app_m = App { layout: 26u8, mode: 10u8 }
+    let wm = ui.Scene.open<Msg>(64u64, 220.0, 160.0)
+    wm.prefer(.Instant)
+    let _ = wm.step_with(app_m, mut sh, text, app_draw)
+    let am = rect_of(wm, a_path)
+    let mx = am.x + 40.0
+    let my = am.y + 10.0
+    wm.input_with(mut app_m, .Move { x: mx, y: my }, app_draw, app_on)
+    let _ = wm.step_with(app_m, mut sh, text, app_draw)
+    wm.input_with(mut app_m, .Down { x: mx, y: my }, app_draw, app_on)
+    assert wm.is_dragging() && wm.eph.input_hover is .Some(_) && wm.input_pending_leave is .None
+    wm.input_with(mut app_m, .Move { x: 210.0, y: 150.0 }, app_draw, app_on_hide_drag)
+    assert !wm.is_dragging() && count_ev(app_m, 1u8, 4u8) == 1u64 && wm.eph.input_hover is .None
+    wm.input_with(mut app_m, .Up { x: 210.0, y: 150.0 }, app_draw, app_on)
+    assert count_ev(app_m, 1u8, 4u8) == 1u64
+    wm.input_with(mut app_m, .Move { x: mx, y: my }, app_draw, app_on)
+    assert wm.eph.input_hover is .Some(_)
+
+    // Removing on_drag during step_with clears drag and queues leave for the live on_input owner.
+    let app_s = App { layout: 26u8, mode: 10u8 }
+    let ws = ui.Scene.open<Msg>(64u64, 220.0, 160.0)
+    ws.prefer(.Instant)
+    let _ = ws.step_with(app_s, mut sh, text, app_draw)
+    let as_ = rect_of(ws, a_path)
+    let sx = as_.x + 40.0
+    let sy = as_.y + 10.0
+    ws.input_with(mut app_s, .Move { x: sx, y: sy }, app_draw, app_on)
+    let _ = ws.step_with(app_s, mut sh, text, app_draw)
+    ws.input_with(mut app_s, .Down { x: sx, y: sy }, app_draw, app_on)
+    assert ws.is_dragging() && ws.eph.input_hover is .Some(_) && ws.input_pending_leave is .None
+    ws.input_with(mut app_s, .Move { x: 210.0, y: 150.0 }, app_draw, app_on)
+    assert ws.is_dragging() && ws.input_pending_leave is .None
+    app_s.hide_b = true
+    ws.invalidate()
+    let _ = ws.step_with(app_s, mut sh, text, app_draw)
+    assert !ws.is_dragging() && ws.input_pending_leave is .Some(_) && ws.wants_frame_now()
+    ws.input_with(mut app_s, .Tick { now_ns: 16_000_000u64 }, app_draw, app_on)
+    assert count_ev(app_s, 1u8, 4u8) == 1u64 && ws.eph.input_hover is .None
+    assert ws.control(a_path) is .Some(_)
+
+    // Frozen same-target Down returning Pass while Touches does not queue pending leave.
+    let app_t = App { layout: 4u8, mode: 5u8 }
+    let wt = ui.Scene.open<Msg>(64u64, 300.0, 220.0)
+    wt.prefer(.Instant)
+    let _ = wt.step_with(app_t, mut sh, text, app_draw)
+    let at = rect_of(wt, ui.key("root").child("A"))
+    wt.input_with(mut app_t, .Down { x: 290.0, y: 210.0 }, app_draw, app_on)
+    assert wt.eph.pointer is .Touches { .. } && wt.eph.input_hover is .None
+    wt.input_with(mut app_t, .Move { x: at.x + 10.0, y: at.y + 10.0 }, app_draw, app_on)
+    assert wt.eph.input_hover is .Some(_) && wt.eph.pointer is .Touches { .. }
+    wt.routing.freeze_pointer(wt.latch.routes())
+    wt.input_with(mut app_t, .Down { x: at.x + 10.0, y: at.y + 10.0 }, app_draw, app_on)
+    assert wt.eph.input_grip is .None && wt.eph.input_hover is .Some(_) && wt.input_pending_leave is .None
 }
 
 namespace ui.engine
