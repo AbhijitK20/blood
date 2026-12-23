@@ -20,6 +20,7 @@ pub struct ColorStreams {
     width: u64 = blood.diag.SCALPEL_DEFAULT_WIDTH
     use_scalpel: bool = false
     mono_frames: bool = false
+    prefer_compact: bool = false
 }
 
 /// All-plain stream configuration (`stdout: false, stderr: false`).
@@ -107,11 +108,11 @@ pub fn style_diagnostic_lines(text: str) -> str {
 @derive(Copy)
 priv enum StyleScope { Always, OnFailureOnly, Never }
 
+/// Every routed command reaches the terminal boundary so Scalpel can style `.Tty` documents;
+/// `Show` and `Guide` are guarded against column-0 prefix painting when Scalpel is inactive.
 priv fn cmd_style_scope(cmd: Command) -> StyleScope {
-    match cmd {
-        Command.Show { .. } | Command.Guide { .. } => StyleScope.Always
-        _ => StyleScope.Always
-    }
+    let _ = cmd
+    StyleScope.Always
 }
 
 /// Routed CLI result before terminal ANSI styling: `rendered.text` stays plain so telemetry,
@@ -138,6 +139,9 @@ priv fn format_terminal_output(out: DriveOutput, streams: ColorStreams) -> str {
         return out.rendered.text.clone()
     }
     let use_color: bool = if out.to_stdout { gated.stdout } else { gated.stderr }
+    if gated.prefer_compact && out.rendered.compact_text is Option.Some(ct) {
+        return if use_color { style_diagnostic_lines(ct) } else { ct.clone() }
+    }
     if out.format is blood.diag.RenderFormat.Tty && out.rendered.doc is Option.Some(doc) {
         if use_color && gated.use_scalpel {
             return blood.diag.render_styled_lines(blood.diag.render_human_doc(doc, gated.width), gated.depth)
@@ -165,11 +169,17 @@ priv fn resolve_output_color_streams(out: DriveOutput) -> ColorStreams needs { s
         return ColorStreams.plain()
     }
     let fd: i32 = if out.to_stdout { 1i32 } else { 2i32 }
+    let explicit_fmt = scan_explicit_format(std.os.args())
+    let prefer_compact = !explicit_fmt && (out.format is blood.diag.RenderFormat.Tty)
     match resolve_output_mode(out.color, out.format, fd) {
-        OutputMode.Json | OutputMode.Agent => ColorStreams.plain()
+        OutputMode.Json => ColorStreams.plain()
+        OutputMode.Agent => ColorStreams { prefer_compact }
         OutputMode.Plain { color, .. } => {
-            if !color { ColorStreams.plain() }
-            else { resolve_color_streams(out.color, out.format) }
+            if !color { ColorStreams { prefer_compact } }
+            else {
+                let base = resolve_color_streams(out.color, out.format)
+                ColorStreams { prefer_compact, ..base }
+            }
         }
         OutputMode.Human { depth, width, .. } => {
             let is_mono = depth is blood.diag.ColorDepth.Mono

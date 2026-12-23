@@ -59,6 +59,42 @@ pub fn is_ci_env() -> bool needs { std.sys.Env } {
     env_is_truthy("CI")
 }
 
+/// Whether `args` explicitly specified `--format` or `--json` (stopping at `--` and skipping
+/// value-taking flags with the same scanner helpers used by `scan_json_flag`).
+pub fn scan_explicit_format(args: Vec<str>) -> bool {
+    let verb_idx: Option<u64> = Option<u64>.None
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok = args[i]
+        if tok == "--" { break }
+        if tok == "--json" || tok.starts_with("--format=") {
+            return true
+        }
+        if tok == "--format" {
+            if i + 1u64 < args.len() && !is_non_numeric_flag_token(args[i + 1u64]) {
+                return true
+            }
+            i += 1u64
+            continue
+        }
+        if is_flag_token(tok) {
+            let verb = match verb_idx {
+                Option.Some(vi) => args[vi]
+                Option.None => ""
+            }
+            if scan_skip_value(args, i, verb) {
+                i += 2u64
+                continue
+            }
+            i += 1u64
+            continue
+        }
+        if verb_idx is Option.None { verb_idx = Option<u64>.Some { value: i } }
+        i += 1u64
+    }
+    false
+}
+
 /// Detect terminal color depth from `COLORTERM` and `TERM` (`Truecolor` -> `C256` -> `C16`).
 pub fn detect_color_depth() -> blood.diag.ColorDepth needs { std.sys.Env } {
     let ct = std.sys.Env.var("COLORTERM") ?? ""
@@ -222,25 +258,207 @@ priv fn k2_group_prefix(name: str) -> str {
     }
 }
 
-priv fn k2_try_parse_compare(detail: str) -> Option<blood.diag.CompareBlock> {
-    if !detail.contains("left:") || !detail.contains("right:") { return Option.None }
-    let l_idx = (try detail.find("left:")).ok() ?? return Option.None
-    let r_idx = (try detail.find_from("right:", l_idx + 5u64)).ok() ?? return Option.None
-    let left_raw = detail[(l_idx + 5u64)..r_idx].trim()
-    let left = if left_raw.ends_with(",") { left_raw[0u64..(left_raw.len() - 1u64)].trim() } else { left_raw }
-    let right_rest = detail[(r_idx + 6u64)..detail.len()]
-    let nl = blood.diag.line_break_from(right_rest, 0u64)
-    let right = right_rest[0u64..nl].trim()
-    if left.len() == 0u64 || right.len() == 0u64 { return Option.None }
-    Option.Some(blood.diag.CompareBlock { left, right })
+/// Scan a quoted JSON-escaped string starting at `"` (byte `start`), returning one past closing `"`.
+priv fn k2_scan_quoted_end(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    if start >= n || s.byte(start) != '"' { return Option.None }
+    let i = start + 1u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '\\' {
+            if i + 1u64 >= n { return Option.None }
+            i += 2u64
+            continue
+        }
+        if b == '"' { return Option.Some(i + 1u64) }
+        i += 1u64
+    }
+    Option.None
 }
 
-/// Build a `HumanDoc.TestReceipt` from a typed `K2Receipt` for interactive TTY output.
+/// Scan a quoted or `format_assert_window` operand (`[…]"..."[…][ (len N)]`).
+priv fn k2_scan_str_operand_end(s: str, start: u64) -> Option<u64> {
+    let n = s.len()
+    let i = start
+    if i + 3u64 <= n && s[i..(i + 3u64)] == "…" { i += 3u64 }
+    let end = k2_scan_quoted_end(s, i) ?? return Option.None
+    if end + 3u64 <= n && s[end..(end + 3u64)] == "…" { end += 3u64 }
+    if end + 6u64 < n && s[end..(end + 6u64)] == " (len " {
+        let j = end + 6u64
+        let digits: u64 = 0u64
+        while j < n && s.byte(j) >= '0' && s.byte(j) <= '9' {
+            j += 1u64
+            digits += 1u64
+        }
+        if digits > 0u64 && j < n && s.byte(j) == ')' {
+            end = j + 1u64
+        }
+    }
+    Option.Some(end)
+}
+
+priv fn k2_str_starts_at(s: str, at: u64, needle: str) -> bool {
+    at + needle.len() <= s.len() && s[at..(at + needle.len())] == needle
+}
+
+/// Parse a real assertion comparison line emitted by `blood.format_assert_str_cmp` or scalar
+/// assertion checks (`<lhs> != <rhs>` or `<lhs> == <rhs>`). Returns `(lhs, op, rhs)`.
+pub fn k2_split_cmp_line(line: str) -> Option<(str, str, str)> {
+    let n = line.len()
+    if n < 5u64 { return Option.None }
+    let starts_quoted = line.byte(0u64) == '"' || (n >= 4u64 && line[0u64..3u64] == "…" && line.byte(3u64) == '"')
+    if starts_quoted {
+        let lhs_end = k2_scan_str_operand_end(line, 0u64) ?? return Option.None
+        let op = if k2_str_starts_at(line, lhs_end, " != ") { "!=" }
+            else if k2_str_starts_at(line, lhs_end, " == ") { "==" }
+            else { return Option.None }
+        let rhs_start = lhs_end + 4u64
+        let rhs_end = k2_scan_str_operand_end(line, rhs_start) ?? return Option.None
+        if rhs_end != n { return Option.None }
+        return Option.Some((line[0u64..lhs_end].clone(), op, line[rhs_start..rhs_end].clone()))
+    }
+    for op in ["!=", "=="] {
+        let sep = " $op "
+        let pos_opt: Option<u64> = (try line.find(sep)).ok()
+        let Option.Some(pos) = pos_opt else { continue }
+        let second_opt: Option<u64> = (try line.find_from(sep, pos + 4u64)).ok()
+        if second_opt is Option.Some { continue }
+        let lhs = line[0u64..pos]
+        let rhs = line[(pos + 4u64)..n]
+        if lhs.len() == 0u64 || rhs.len() == 0u64 { continue }
+        if lhs.contains(" ") || rhs.contains(" ") || lhs.contains("\t") || rhs.contains("\t") { continue }
+        return Option.Some((lhs.clone(), op.clone(), rhs.clone()))
+    }
+    Option.None
+}
+
+/// Extract `path:line` from the trailing balanced `(...)` of a native assertion header line
+/// (`blood failure: assert failed in <sym> (<loc>)`), ignoring `(site N)` placeholders.
+pub fn k2_extract_assert_loc(header_line: str) -> str {
+    let pfx = "blood failure: assert failed in "
+    if !header_line.starts_with(pfx) || !header_line.ends_with(")") { return "" }
+    let n = header_line.len()
+    if n <= pfx.len() + 2u64 { return "" }
+    let depth: u64 = 1u64
+    let i = n - 2u64
+    let found_open: Option<u64> = Option.None
+    loop {
+        let b = header_line.byte(i)
+        if b == ')' { depth += 1u64 }
+        else if b == '(' {
+            depth -= 1u64
+            if depth == 0u64 { found_open = Option.Some(i); break }
+        }
+        if i <= pfx.len() { break }
+        i -= 1u64
+    }
+    let Option.Some(open) = found_open else { return "" }
+    let inner = header_line[(open + 1u64)..(n - 1u64)]
+    if inner.len() == 0u64 || inner.starts_with("site ") || !inner.contains(":") { return "" }
+    inner.clone()
+}
+
+/// Extract `(loc, cmp, extra_notes)` from a native or VM test assertion failure `detail` without
+/// discarding any unparsed header or trailing context lines (such as `first diff at byte ...`).
+pub fn k2_parse_assert_detail(detail: str) -> (str, Option<blood.diag.CompareBlock>, Vec<str>) {
+    let raw = detail.split("\n")
+    let lines: Vec<str> = []
+    for part in raw {
+        let clean = if part.ends_with("\r") { part[0u64..(part.len() - 1u64)].clone() } else { part.clone() }
+        lines.push(move clean)
+    }
+    while lines.len() > 0u64 && lines[lines.len() - 1u64].len() == 0u64 {
+        try { let _ = lines.pop()? } catch { NotFound {} => break }
+    }
+    if lines.len() == 0u64 { return ("", Option.None, []) }
+    let first = lines[0]
+    let native_pfx = "blood failure: assert failed in "
+    if first.starts_with(native_pfx) {
+        let loc = k2_extract_assert_loc(first)
+        if lines.len() >= 2u64 && k2_split_cmp_line(lines[1]) is Option.Some((l, op, r)) {
+            let extra: Vec<str> = []
+            if loc.len() == 0u64 { extra.push(first.clone()) }
+            for i in 2u64..lines.len() {
+                if lines[i].len() > 0u64 { extra.push(lines[i].clone()) }
+            }
+            return (loc, Option.Some(blood.diag.CompareBlock { left: l, right: r, op }), extra)
+        }
+        return (loc, Option.None, [detail.trim()])
+    }
+    let vm_pfx = "${compiler.trap_name(compiler.BirTrapKind.AssertionFailed)}: "
+    if first.starts_with(vm_pfx) {
+        let body = first[vm_pfx.len()..first.len()].clone()
+        if k2_split_cmp_line(body) is Option.Some((l, op, r)) {
+            let extra: Vec<str> = []
+            for i in 1u64..lines.len() {
+                if lines[i].len() > 0u64 { extra.push(lines[i].clone()) }
+            }
+            return ("", Option.Some(blood.diag.CompareBlock { left: l, right: r, op }), extra)
+        }
+        return ("", Option.None, [detail.trim()])
+    }
+    let trimmed = detail.trim()
+    ("", Option.None, if trimmed.len() > 0u64 { [trimmed] } else { [] })
+}
+
+priv fn k2_append_obs_notes(mut notes: Vec<str>, o: blood.runner.TestObservation, detail_notes: Vec<str>, stderr: str, include_meta: bool) {
+    if o.cutover is Option.Some(reason) {
+        notes.push("cutover to ${k2_engine_name(o.engine)}: $reason")
+    }
+    if include_meta {
+        let stop_name = match o.stop {
+            blood.runner.TestStop.Complete => "pass"
+            blood.runner.TestStop.Failed => "fail"
+            blood.runner.TestStop.Timeout => "timeout"
+            blood.runner.TestStop.Crash => "crash"
+            blood.runner.TestStop.Gap => "gap"
+            blood.runner.TestStop.Drift => "drift"
+        }
+        let meta = "$stop_name  cases=${o.ran}  engine=${k2_engine_name(o.engine)}"
+        if o.seed is Option.Some(seed) { meta.push("  seed=$seed") }
+        if o.budget_reached { meta.push("  budget_reached") }
+        if o.edges != 0u64 || o.corpus != 0u64 {
+            meta.push("  corpus=${o.corpus}  edges=${o.edges}  milestones=${o.milestones}")
+        }
+        notes.push(move meta)
+    }
+    for dn in detail_notes {
+        if dn.len() > 0u64 { notes.push(dn.clone()) }
+    }
+    if o.stdout.len() > 0u64 { notes.push("stdout:\n${o.stdout}") }
+    if stderr.len() > 0u64 { notes.push("stderr:\n$stderr") }
+    if o.original.len() > 0u64 { notes.push("original: ${o.original}") }
+    if o.confirmations != 0u64 { notes.push("strict confirmations: ${o.confirmations}") }
+    if o.probes != 0u64 { notes.push("shrink: ${o.probes}/${o.probe_limit} probes") }
+    if o.reduced.len() > 0u64 { notes.push("reduced: ${o.reduced}") }
+    if o.rerun.len() > 0u64 { notes.push("rerun: ${o.rerun}") }
+    if o.events != 0u64 { notes.push("trace: ${o.events} events") }
+    for step in o.history {
+        notes.push("${step.step} ${step.kind} ${step.symbol}")
+    }
+    for frame in o.frames {
+        notes.push("at `${frame.symbol}`")
+        for local in frame.locals {
+            if local.value.len() > 0u64 { notes.push("  `${local.name}` = `${local.value}`") }
+            else { notes.push("  `${local.name}`") }
+        }
+    }
+}
+
+priv fn k2_refusal_key(name: str, why: str) -> str { "$name\x00$why" }
+
+/// Build a `HumanDoc.TestReceipt` from a typed `K2Receipt` for interactive TTY output, sharing
+/// `k2_classify_choice` directly with `k2_reduce` and preserving all nontrivial observation
+/// evidence (including `--show-output`, shrink stats, and replay nondeterminism warnings).
 /// Returns `Option.None` for `--list` and `--trace` runs so line-per-test and trace streams stay verbatim.
 priv fn k2_build_test_doc(r: K2Receipt, strip: bool) -> Option<blood.diag.HumanDoc> {
     if r.listing || r.trace { return Option.None }
     let wide_refusal = k2_wide_refusal()
     let wide = for n in r.refusals { if n.name == wide_refusal.name && n.why == wide_refusal.why { break true } } else { false }
+    let choice_names = Set.new<str>()
+    for c in r.choices { let _ = choice_names.insert(c.name.clone()) }
+    let blocked = wide || (for n in r.refusals { if !choice_names.contains(n.name) { break true } } else { false })
+    let stopped_after_fail = !r.listing && r.stopped && k2_receipt_has_failure(r)
 
     let group_index = Map.new<str, u64>()
     let groups: Vec<blood.diag.TestGroupRow> = []
@@ -259,83 +477,116 @@ priv fn k2_build_test_doc(r: K2Receipt, strip: bool) -> Option<blood.diag.HumanD
                 idx
             }
         }
-        if c.refusal is Option.Some(why) {
-            let _ = emitted_refusals.insert(c.name.clone())
-            groups[g_idx].marks.push(blood.diag.TestMark.Fail)
-            groups[g_idx].refused += 1u64
-            failures.push(blood.diag.DiagFrame {
-                severity: blood.diag.Severity.Warning,
-                code: "refused",
-                head: c.name.clone(),
-                notes: [why.clone()],
-            })
-            continue
-        }
-        let Option.Some(o) = c.observation else { continue }
-        match o.stop {
-            blood.runner.TestStop.Complete => {
+        match k2_classify_choice(r, c, blocked, stopped_after_fail) {
+            K2ChoiceVerdict.Unrun | K2ChoiceVerdict.Listed => {
+                groups[g_idx].marks.push(blood.diag.TestMark.Skip)
+            }
+            K2ChoiceVerdict.BlockedUnprepared => {
+                groups[g_idx].marks.push(blood.diag.TestMark.Skip)
+            }
+            K2ChoiceVerdict.Refused { why } | K2ChoiceVerdict.Gap { why } => {
+                let _ = emitted_refusals.insert(k2_refusal_key(c.name, why))
+                groups[g_idx].marks.push(blood.diag.TestMark.Refused)
+                groups[g_idx].refused += 1u64
+                let notes: Vec<str> = []
+                let code = if c.observation is Option.Some(o) {
+                    let detail = if strip { expect_strip_markers(o.detail) } else { o.detail.clone() }
+                    let stderr = if strip { expect_strip_markers(o.stderr) } else { o.stderr.clone() }
+                    let dn: Vec<str> = if detail.len() > 0u64 && detail != why { [detail] } else { [] }
+                    notes.push(why.clone())
+                    k2_append_obs_notes(mut notes, o, dn, stderr, true)
+                    match o.stop {
+                        blood.runner.TestStop.Gap => "gap"
+                        blood.runner.TestStop.Drift => "drift"
+                        _ => "refused"
+                    }
+                } else {
+                    notes.push(why.clone())
+                    "refused"
+                }
+                failures.push(blood.diag.DiagFrame {
+                    severity: blood.diag.Severity.Warning,
+                    code,
+                    head: c.name.clone(),
+                    notes,
+                })
+            }
+            K2ChoiceVerdict.Passed => {
                 groups[g_idx].marks.push(if c.cached { blood.diag.TestMark.Cached } else { blood.diag.TestMark.Pass })
                 groups[g_idx].passed += 1u64
-            }
-            _ => {
-                groups[g_idx].marks.push(blood.diag.TestMark.Fail)
-                groups[g_idx].failed += 1u64
-                let stop_name = match o.stop {
-                    blood.runner.TestStop.Complete => "pass"
-                    blood.runner.TestStop.Failed => "fail"
-                    blood.runner.TestStop.Timeout => "timeout"
-                    blood.runner.TestStop.Crash => "crash"
-                    blood.runner.TestStop.Gap => "gap"
-                    blood.runner.TestStop.Drift => "drift"
-                }
-                let detail = if strip { expect_strip_markers(o.detail) } else { o.detail.clone() }
-                let stderr = if strip { expect_strip_markers(o.stderr) } else { o.stderr.clone() }
-                let cmp = k2_try_parse_compare(detail)
-                let notes: Vec<str> = []
-                if o.cutover is Option.Some(reason) {
-                    notes.push("cutover to ${k2_engine_name(o.engine)}: $reason")
-                }
-                let meta = "$stop_name  cases=${o.ran}  engine=${k2_engine_name(o.engine)}"
-                if o.seed is Option.Some(seed) { meta.push("  seed=$seed") }
-                if o.edges != 0u64 || o.corpus != 0u64 {
-                    meta.push("  corpus=${o.corpus}  edges=${o.edges}  milestones=${o.milestones}")
-                }
-                notes.push(move meta)
-                if detail.len() > 0u64 && cmp is Option.None { notes.push(move detail) }
-                if o.stdout.len() > 0u64 { notes.push("stdout: ${o.stdout.trim()}") }
-                if stderr.len() > 0u64 { notes.push("stderr: ${stderr.trim()}") }
-                if o.original.len() > 0u64 { notes.push("original: ${o.original}") }
-                if o.reduced.len() > 0u64 { notes.push("reduced: ${o.reduced}") }
-                if o.rerun.len() > 0u64 { notes.push("rerun: ${o.rerun}") }
-                if k2_replay_passed(r, c, o) {
-                    let tier = match c.tier { Option.Some(t) => k2_tier_name(t), Option.None => "unknown" }
-                    notes.push("NON-DETERMINISTIC (if code is unchanged): replay witness passed instead of failing (engine=${k2_engine_name(o.engine)} tier=$tier)")
-                }
-                for frame in o.frames {
-                    notes.push("at `${frame.symbol}`")
-                    for local in frame.locals {
-                        if local.value.len() > 0u64 { notes.push("  `${local.name}` = `${local.value}`") }
+                if c.observation is Option.Some(o) {
+                    let replay_nd = k2_replay_passed(r, c, o)
+                    if replay_nd || !k2_choice_is_plain_pass(c) {
+                        let detail = if strip { expect_strip_markers(o.detail) } else { o.detail.clone() }
+                        let stderr = if strip { expect_strip_markers(o.stderr) } else { o.stderr.clone() }
+                        let dn: Vec<str> = if detail.len() > 0u64 { [detail] } else { [] }
+                        let notes: Vec<str> = []
+                        if replay_nd {
+                            let tier = match c.tier { Option.Some(t) => k2_tier_name(t), Option.None => "unknown" }
+                            notes.push("NON-DETERMINISTIC (if code is unchanged): replay witness passed instead of failing (scheduler or leaked host effect; engine=${k2_engine_name(o.engine)} tier=$tier process=${c.process} tape=${c.tape} fibers=${c.fibers})")
+                        }
+                        let show_meta = replay_nd || o.ran != 1u64 || o.seed is Option.Some || o.budget_reached || o.edges != 0u64 || o.corpus != 0u64
+                        k2_append_obs_notes(mut notes, o, dn, stderr, show_meta)
+                        if notes.len() > 0u64 {
+                            failures.push(blood.diag.DiagFrame {
+                                severity: if replay_nd { blood.diag.Severity.Warning } else { blood.diag.Severity.Passed },
+                                code: k2_engine_name(o.engine),
+                                head: c.name.clone(),
+                                notes,
+                            })
+                        }
                     }
                 }
-                let end = if o.original.len() == 0u64 && o.stop is (blood.runner.TestStop.Failed | blood.runner.TestStop.Timeout | blood.runner.TestStop.Crash) {
-                    let seeded = c.cases > 1u64 || r.source is (K2Input.Seeds | K2Input.Search) || c.tape || c.widths.len() > 0u64 || o.seed is Option.Some(_)
-                    if seeded { "blood test ${blood.runner.sim_shell_arg(c.name)} --seeds 0:64" } else { "" }
-                } else { "" }
-                failures.push(blood.diag.DiagFrame {
-                    severity: blood.diag.Severity.Failed,
-                    code: k2_engine_name(o.engine),
-                    head: c.name.clone(),
-                    cmp,
-                    notes,
-                    end,
-                })
+            }
+            K2ChoiceVerdict.Failed => {
+                groups[g_idx].marks.push(blood.diag.TestMark.Fail)
+                groups[g_idx].failed += 1u64
+                if c.observation is Option.Some(o) {
+                    let detail = if strip { expect_strip_markers(o.detail) } else { o.detail.clone() }
+                    let stderr = if strip { expect_strip_markers(o.stderr) } else { o.stderr.clone() }
+                    let (loc, cmp, extra_dn) = k2_parse_assert_detail(detail)
+                    let notes: Vec<str> = []
+                    k2_append_obs_notes(mut notes, o, extra_dn, stderr, true)
+                    let end = if o.original.len() == 0u64 && o.stop is (blood.runner.TestStop.Failed | blood.runner.TestStop.Timeout | blood.runner.TestStop.Crash) {
+                        let seeded = c.cases > 1u64 || r.source is (K2Input.Seeds | K2Input.Search) || c.tape || c.widths.len() > 0u64 || o.seed is Option.Some(_)
+                        if seeded {
+                            let search = if c.tape || c.widths.len() > 0u64 { " or `--fuzz 64`" } else { "" }
+                            notes.push("sweep more schedules with `blood test ${blood.runner.sim_shell_arg(c.name)} --seeds 0:64`$search")
+                            "blood test ${blood.runner.sim_shell_arg(c.name)} --seeds 0:64"
+                        } else {
+                            notes.push("if this flaked, parameterize the test with `(seed: u64)` and run `--seeds 0:64` to capture a replayable `bt1_` token")
+                            ""
+                        }
+                    } else { "" }
+                    failures.push(blood.diag.DiagFrame {
+                        severity: blood.diag.Severity.Failed,
+                        code: k2_engine_name(o.engine),
+                        loc,
+                        head: c.name.clone(),
+                        cmp,
+                        notes,
+                        end,
+                    })
+                }
             }
         }
     }
 
     let notes: Vec<str> = []
+    let rel = blood.runner.effective_test_release(r.requested_engine, r.release)
+    let grd = blood.runner.GuardMode.merge_engine(r.requested_engine, r.guard)
+    let mode_parts: Vec<str> = []
+    if rel { mode_parts.push("release=true") }
+    if grd.enabled() { mode_parts.push("guard=${grd.name()}") }
+    if r.sanitizer.is_enabled() { mode_parts.push("sanitizer=${r.sanitizer.tag()}") }
+    if r.stopped { mode_parts.push("stopped after failure") }
+    if mode_parts.len() > 0u64 { notes.push(std.text.join(mode_parts, "  ")) }
     for ex in r.exclusions { notes.push("skipped ${ex.name}: ${ex.why}") }
-    for rf in r.refusals { if !emitted_refusals.contains(rf.name) { notes.push("refused ${rf.name}: ${rf.why}") } }
+    for rf in r.refusals {
+        if !emitted_refusals.contains(k2_refusal_key(rf.name, rf.why)) {
+            notes.push("refused ${rf.name}: ${rf.why}")
+        }
+    }
     for en in r.expect_notes { notes.push(en.clone()) }
     if r.omitted > 0u64 { notes.push("${r.omitted} omitted (use --all-reaching)") }
 
@@ -360,18 +611,31 @@ priv fn k2_build_test_doc(r: K2Receipt, strip: bool) -> Option<blood.diag.HumanD
     })
 }
 
-/// Build a `HumanDoc.PkgAuthority` grid from `PkgAuthorityIssue` items (display-only).
+/// Build a `HumanDoc.PkgAuthority` grid from `PkgAuthorityIssue` items (display-only), preserving
+/// per-issue target manifest, transitive `via` chain, FFI summary, and callback deficits.
 priv fn pkg_build_authority_doc(cmd: str, current_manifest: view str, issues: Vec<PkgAuthorityIssue>) -> blood.diag.HumanDoc {
     let cap_set = Set.new<str>()
     let has_ffi = false
+    let has_cbs = false
     for it in issues {
         for c in it.total_caps { let _ = cap_set.insert(blood.drive_core.pkg_cap_word(c)) }
         for c in it.missing_caps { let _ = cap_set.insert(blood.drive_core.pkg_cap_word(c)) }
         if it.total_ffi || it.missing_ffi { has_ffi = true }
+        if it.total_callbacks.len() > 0u64 || it.missing_callbacks.len() > 0u64 { has_cbs = true }
     }
     let caps: Vec<str> = [w.clone() for w in cap_set.items_view()]
     caps.sort()
     if has_ffi { caps.push("ffi") }
+    if has_cbs { caps.push("callbacks") }
+
+    let default_manifest = if current_manifest.len() > 0u64 { current_manifest.to_owned() } else { "package.blood" }
+    let direct_manifests = Set.new<str>()
+    for it in issues {
+        if it.direct && it.manifest.len() > 0u64 {
+            let _ = direct_manifests.insert_str_view(it.manifest)
+        }
+    }
+    let show_all_manifests = direct_manifests.len() > 1u64
 
     let rows: Vec<blood.diag.PkgCapRow> = []
     let snippets: Vec<blood.diag.PkgGrantSnippet> = []
@@ -386,6 +650,10 @@ priv fn pkg_build_authority_doc(cmd: str, current_manifest: view str, issues: Ve
                 if it.missing_ffi { cells.push(blood.diag.PkgCapCell.Missing) }
                 else if it.total_ffi { cells.push(blood.diag.PkgCapCell.Granted) }
                 else { cells.push(blood.diag.PkgCapCell.None) }
+            } else if col == "callbacks" {
+                if it.missing_callbacks.len() > 0u64 { cells.push(blood.diag.PkgCapCell.Missing) }
+                else if it.total_callbacks.len() > 0u64 { cells.push(blood.diag.PkgCapCell.Granted) }
+                else { cells.push(blood.diag.PkgCapCell.None) }
             } else if missing_words.contains(col) {
                 cells.push(blood.diag.PkgCapCell.Missing)
             } else if total_words.contains(col) {
@@ -394,15 +662,39 @@ priv fn pkg_build_authority_doc(cmd: str, current_manifest: view str, issues: Ve
                 cells.push(blood.diag.PkgCapCell.None)
             }
         }
+        let target_manifest = if it.direct && it.manifest.len() > 0u64 { it.manifest.clone() } else { default_manifest.clone() }
         let status = if it.escalation { "test escalation" } else if it.test_only { "test · unapproved" } else { "unapproved" }
-        rows.push(blood.diag.PkgCapRow { name: it.name.clone(), direct: it.direct, status, cells })
+        let display_name = if it.direct && (show_all_manifests || target_manifest != default_manifest) {
+            "${it.name} ($target_manifest)"
+        } else {
+            it.name.clone()
+        }
+        let via = if it.via.len() >= 2u64 { "via ${std.text.join(it.via, " -> ")}" } else { "" }
+        let detail_parts: Vec<str> = []
+        if it.missing_ffi && it.ffi_summary.len() > 0u64 {
+            detail_parts.push("ffi: ${it.ffi_summary}")
+        }
+        if it.missing_callbacks.len() > 0u64 {
+            let quoted: Vec<str> = [blood.print.quoted_item(cb) for cb in it.missing_callbacks]
+            detail_parts.push("callbacks: [${std.text.join(quoted, ", ")}]")
+        }
+        let detail = if detail_parts.len() > 0u64 { std.text.join(detail_parts, " · ") } else { "" }
+        rows.push(blood.diag.PkgCapRow { name: display_name, direct: it.direct, status, cells, via, detail })
         if it.snippet.len() > 0u64 {
-            snippets.push(blood.diag.PkgGrantSnippet { text: it.snippet.clone(), flags: it.cli_flags.clone() })
+            let kind = if it.snippet.starts_with("Dep {") { "manifest" } else { "grants" }
+            let flags = if kind == "manifest" { it.cli_flags.clone() } else { "" }
+            snippets.push(blood.diag.PkgGrantSnippet {
+                text: it.snippet.clone(),
+                flags,
+                manifest: target_manifest,
+                kind,
+                dep: it.name.clone(),
+            })
         }
     }
     blood.diag.HumanDoc.PkgAuthority {
         cmd: cmd.clone(),
-        manifest: current_manifest.to_owned(),
+        manifest: default_manifest,
         caps,
         rows,
         snippets,

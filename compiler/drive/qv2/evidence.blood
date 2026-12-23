@@ -36,7 +36,8 @@ fn qv2_refusal(fault: ImportFault, pin: blood_core.PublishFence, capture: QueryC
     if fault is .Query(_) | .Malformed(_) { return blood.diag.Rendered { text: qv2_import_text(fault, capture.delta, .Compact, errors), code: 2u8 } }
     if !(fmt is .Json) {
         let doc = if fmt is .Tty { qv2_build_import_doc(fault, capture.delta, errors) } else { Option<blood.diag.HumanDoc>.None }
-        return blood.diag.Rendered { text: qv2_import_text(fault, capture.delta, fmt, errors), code: 1u8, doc }
+        let compact_text: Option<str> = if fmt is .Tty { Option.Some(qv2_import_text(fault, capture.delta, .Compact, errors)) } else { Option.None }
+        return blood.diag.Rendered { text: qv2_import_text(fault, capture.delta, fmt, errors), code: 1u8, doc, compact_text }
     }
     let messages: Vec<str> = []
     let causes: Vec<Vec<u8>> = []
@@ -987,19 +988,35 @@ priv fn qv2_render_verdict(issues: [blood.query.QueryIssue], fmt: blood.diag.Ren
     if rows.len() == 0 { return qv2_clean(verb) }
     rows.sort_by_key(|row: (str, str, Option<blood.diag.DiagFrame>)| -> str { row.0.clone() })
     let text = ""
+    let compact_buf = ""
     let frames: Vec<blood.diag.DiagFrame> = []
     for row in rows {
         text.push(row.1)
+        if want_doc {
+            if row.0.len() > 0u64 {
+                compact_buf.push(row.0)
+                if !row.0.ends_with("\n") { compact_buf.push("\n") }
+            } else {
+                compact_buf.push(row.1)
+            }
+        }
         if row.2 is Option.Some(fr) { frames.push(fr.clone()) }
     }
     let count = rows.len()
-    text.push("error: $count definition(s) refused\n")
+    let footer = "error: $count definition(s) refused\n"
+    text.push(footer)
+    let compact_text: Option<str> = if want_doc {
+        compact_buf.push(footer)
+        Option.Some(move compact_buf)
+    } else {
+        Option.None
+    }
     let doc: Option<blood.diag.HumanDoc> = if want_doc && frames.len() > 0u64 {
         Option.Some(blood.diag.HumanDoc.Frames { frames, footer_count: count, footer_refused: count })
     } else {
         Option.None
     }
-    blood.diag.Rendered { text, code: 1u8, doc }
+    blood.diag.Rendered { text, code: 1u8, doc, compact_text }
 }
 
 /// A cold K2 store is created once, then recovered as the branch it is. The cache lives beside

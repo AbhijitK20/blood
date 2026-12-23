@@ -1,30 +1,33 @@
-/// Semantic style roles and lexer-backed Blood syntax highlighting for the Scalpel TTY renderer.
+/// Semantic style roles, terminal control sanitization, and lexer-backed Blood syntax highlighting
+/// for the Scalpel TTY renderer.
 ///
 /// Every `blood.Keyword`, `blood.ExprHead`, `blood.TypeHead`, `blood.ContextWord`, and `blood.Punct`
 /// variant is matched exhaustively with no wildcard, so adding a token to
 /// `compiler/syntax/parse/token/kinds.blood` fails `blood check` until it receives a role.
-/// When source text does not lex (such as a syntax-error file), highlighting falls back to plain
-/// `Role.Txt` lines so broken files remain legible.
+/// Scalar type names delegate directly to `blood.type_scalar` so the highlighter never drifts from
+/// the parser. When source text does not lex, highlighting falls back to plain `Role.Txt` lines.
 namespace blood.diag;
 
+pub const SCALPEL_TAB_STOP: u64 = 4u64
+
 /// Terminal color capability tier used when turning semantic `Role` / `Bg` styles into SGR escapes.
-@derive(std.Eq, std.Show, Copy)
+@derive(std.Eq, std.Show, Copy, bind.Pack)
 pub enum ColorDepth { Mono, C16, C256, Truecolor }
 
 /// Semantic foreground roles for the Scalpel palette. `Txt` maps to the terminal's own default
 /// foreground (no `38;...` escape when not hushed) so light terminals remain readable.
-@derive(std.Eq, Copy)
+@derive(std.Eq, Copy, bind.Pack)
 pub enum Role {
     Txt, Mut, Fnt, Err, Acc, Sec, Warn, Adv, Ok,
     Kw, Fx, Ty, Pth, Str, Num, Com, Doc, Att, Var, Pun, Fnn, Onp, Ink,
 }
 
 /// Semantic background roles for intraline diffs and status bands.
-@derive(std.Eq, Copy)
+@derive(std.Eq, Copy, bind.Pack)
 pub enum Bg { None, Del, DelH, Add, AddH, Pill, WPill, OkPill, Chip, Band, Hit }
 
 /// Resolved text attributes for one contiguous span.
-@derive(std.Eq, Copy)
+@derive(std.Eq, Copy, bind.Pack)
 pub struct Style {
     pub role: Role = Role.Txt
     pub bg: Bg = Bg.None
@@ -38,8 +41,9 @@ pub fn Style.of(role: Role) -> Style { Style { role } }
 pub fn Style.bold_of(role: Role) -> Style { Style { role, bold: true } }
 pub fn Style.underline_of(role: Role) -> Style { Style { role, underline: true } }
 
-/// One styled run of text (never contains raw ANSI escapes or newlines inside a rendered line).
-@derive(std.Eq)
+/// One styled run of text (sanitized before layout and again at emission so no raw terminal control
+/// bytes reach stdout/stderr even in `ColorDepth.Mono`).
+@derive(std.Eq, bind.Pack)
 pub struct StyledSpan {
     pub text: str
     pub style: Style = Style {}
@@ -72,6 +76,130 @@ pub fn StyledLine.push_line(mut line: StyledLine, move other: StyledLine) {
         line.push(move sp.text, sp.style)
     }
 }
+
+// ---- Terminal control sanitization & tab expansion --------------------------------------------
+
+priv fn hex_digit_lower(v: u8) -> u8 {
+    let lo = v & 0x0Fu8
+    if lo < 10u8 { '0' + lo } else { 'a' + (lo - 10u8) }
+}
+
+priv fn push_c0_escape(mut out: std.bytes.Bytes, b: u8) {
+    if b == '\n' { out.push_str("\\n") }
+    else if b == '\r' { out.push_str("\\r") }
+    else if b == '\t' { out.push_str("\\t") }
+    else if b == 0u8 { out.push_str("\\0") }
+    else {
+        out.push_str("\\x")
+        out.push_byte(hex_digit_lower(b >> 4u8))
+        out.push_byte(hex_digit_lower(b))
+    }
+}
+
+priv fn c0_escape_cells(b: u8) -> u64 {
+    if b == '\n' || b == '\r' || b == '\t' || b == 0u8 { 2u64 } else { 4u64 }
+}
+
+priv fn is_c1_lead_at(s: str, i: u64, n: u64) -> bool {
+    s.byte(i) == 0xC2u8 && i + 1u64 < n && s.byte(i + 1u64) >= 0x80u8 && s.byte(i + 1u64) <= 0x9Fu8
+}
+
+/// Replace ASCII C0 controls (`0x00..=0x1F`), DEL (`0x7F`), and UTF-8 C1 controls
+/// (`U+0080..=U+009F`, including 8-bit CSI `U+009B`) with visible ASCII escapes (`\xHH` /
+/// `\u{00HH}`). When `expand_tabs` is true, `\t` expands to spaces against `start_col` and
+/// `SCALPEL_TAB_STOP`.
+pub fn sanitize_terminal_text(s: str, expand_tabs: bool, start_col: u64) -> str {
+    let n = s.len()
+    let clean = for i in 0u64..n {
+        let b = s.byte(i)
+        if b < 0x20u8 || b == 0x7Fu8 || is_c1_lead_at(s, i, n) { break false }
+    } else { true }
+    if clean { return s.clone() }
+    let out = std.bytes.Bytes.with_capacity(n + 16u64)
+    let col = start_col
+    let i: u64 = 0u64
+    while i < n {
+        let b = s.byte(i)
+        if b == '\t' && expand_tabs {
+            let adv = SCALPEL_TAB_STOP - (col % SCALPEL_TAB_STOP)
+            for _ in 0u64..adv { out.push_byte(' ') }
+            col += adv
+            i += 1u64
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            push_c0_escape(mut out, b)
+            col += c0_escape_cells(b)
+            i += 1u64
+        } else if is_c1_lead_at(s, i, n) {
+            let b2 = s.byte(i + 1u64)
+            out.push_str("\\u{00")
+            out.push_byte(hex_digit_lower(b2 >> 4u8))
+            out.push_byte(hex_digit_lower(b2))
+            out.push_byte('}')
+            col += 8u64
+            i += 2u64
+        } else if b < 0x80u8 {
+            out.push_byte(b)
+            col += 1u64
+            i += 1u64
+        } else {
+            let cl = std.text.cluster_at(s, i)
+            let end = if cl.end > i { cl.end } else { i + 1u64 }
+            out.push_str_range(s, i, end - i)
+            col += cl.width
+            i = end
+        }
+    }
+    try { out.to_str()? } catch { std.Malformed { .. } => "<invalid-utf8>" }
+}
+
+/// Sanitize and tab-expand a `StyledLine` across span boundaries so `str_width` and `cluster_at`
+/// match rendered terminal columns exactly.
+pub fn sanitize_styled_line(line: StyledLine, expand_tabs: bool) -> StyledLine {
+    let out = StyledLine.empty()
+    let col: u64 = 0u64
+    for sp in line.spans {
+        let cleaned = sanitize_terminal_text(sp.text, expand_tabs, col)
+        col += std.text.str_width(cleaned)
+        out.push(move cleaned, sp.style)
+    }
+    out
+}
+
+/// Display column (0-based terminal cells) at `target_byte` inside `src[line_lo..line_hi]`,
+/// matching `sanitize_terminal_text(..., true, 0)` cell-for-cell (wide chars, combining marks,
+/// tab stops, and escaped C0/DEL/C1 controls).
+pub fn display_col_in_line(src: str, line_lo: u64, line_hi: u64, target_byte: u64) -> u64 {
+    if target_byte <= line_lo { return 0u64 }
+    let limit = if target_byte < line_hi { target_byte } else { line_hi }
+    let safe_lim = if limit > src.len() { src.len() } else { limit }
+    let col: u64 = 0u64
+    let i = line_lo
+    while i < safe_lim {
+        let b = src.byte(i)
+        if b == '\t' {
+            col += SCALPEL_TAB_STOP - (col % SCALPEL_TAB_STOP)
+            i += 1u64
+        } else if b < 0x20u8 || b == 0x7Fu8 {
+            col += c0_escape_cells(b)
+            i += 1u64
+        } else if is_c1_lead_at(src, i, line_hi) {
+            col += 8u64
+            i += 2u64
+        } else if b < 0x80u8 && (i + 1u64 >= line_hi || src.byte(i + 1u64) < 0x80u8) {
+            col += 1u64
+            i += 1u64
+        } else {
+            let cl = std.text.cluster_bounded(src, i, line_hi)
+            let end = if cl.end > i { cl.end } else { i + 1u64 }
+            if end > safe_lim { break }
+            col += cl.width
+            i = end
+        }
+    }
+    col
+}
+
+// ---- Exhaustive lexer token role maps ---------------------------------------------------------
 
 /// Exhaustive role map for `blood.Keyword` (no catch-all so new keywords cannot drift).
 pub fn role_for_keyword(k: blood.Keyword) -> Role {
@@ -210,14 +338,9 @@ pub fn role_for_punct(p: blood.Punct) -> Role {
     }
 }
 
-priv fn hl_is_prim_scalar(word: view str) -> bool {
-    match word {
-        "str" | "bool" | "usize" | "isize"
-        | "u8" | "u16" | "u32" | "u64" | "u128"
-        | "i8" | "i16" | "i32" | "i64" | "i128"
-        | "f16" | "f32" | "f64" | "f128" => true
-        _ => false
-    }
+/// Builtin primitive type names shared with the parser (`blood.type_scalar`) plus `str` and `bool`.
+priv fn hl_is_prim_scalar(word: str) -> bool {
+    word == "str" || word == "bool" || blood.type_scalar(word) is Option.Some
 }
 
 priv fn hl_is_word_like(kind: blood.Tok) -> bool {
@@ -322,7 +445,6 @@ priv fn hl_emit_quoted(mut out: Vec<StyledSpan>, src: str, lo: u64, hi: u64, dep
 priv fn hl_is_module_path_head(src: str, toks: Vec<blood.LexToken>, idx: u64, base: u64) -> bool {
     let n = toks.len()
     let j = idx
-    let saw_dot = false
     while j + 2u64 < n {
         if !(toks[j].kind is blood.Tok.Word) { return false }
         let tlo = base + toks[j].span.lo.to_u64()
@@ -336,10 +458,8 @@ priv fn hl_is_module_path_head(src: str, toks: Vec<blood.LexToken>, idx: u64, ba
         if next_k is blood.Tok.Word && hl_starts_upper(src, nlo, nhi) {
             return true
         }
-        saw_dot = true
         j += 2u64
     }
-    let _ = saw_dot
     false
 }
 
@@ -360,6 +480,7 @@ priv fn hl_tokens_into(mut out: Vec<StyledSpan>, src: str, toks: Vec<blood.LexTo
     let prev_dot_lo: u64 = base
     let in_attr = false
     let in_ns = false
+    let in_mod_path = false
     let path_dots: u64 = 0u64
 
     for i in 0u64..n {
@@ -379,6 +500,7 @@ priv fn hl_tokens_into(mut out: Vec<StyledSpan>, src: str, toks: Vec<blood.LexTo
             prev_dot = tok.kind is blood.Tok.Punct { p: blood.Punct.Dot }
             prev_dot_lo = lo
             prev_fn = false
+            in_mod_path = false
             continue
         }
         in_attr = false
@@ -388,19 +510,22 @@ priv fn hl_tokens_into(mut out: Vec<StyledSpan>, src: str, toks: Vec<blood.LexTo
             prev_dot = tok.kind is blood.Tok.Punct { p: blood.Punct.Dot }
             prev_dot_lo = lo
             prev_fn = false
+            in_mod_path = false
             continue
         }
         in_ns = false
 
-        if path_dots > 0u64 && tok.kind is blood.Tok.Punct { p: blood.Punct.Dot } {
+        if path_dots > 0u64 && !tok.newline && tok.kind is blood.Tok.Punct { p: blood.Punct.Dot } {
             hl_push_range(mut out, src, lo, hi, Role.Pth)
             path_dots -= 1u64
             prev_dot = true
             prev_dot_lo = lo
             prev_fn = false
+            in_mod_path = true
             continue
         }
         path_dots = 0u64
+        if tok.newline { in_mod_path = false }
 
         match tok.kind {
             blood.Tok.Keyword { k } => {
@@ -409,24 +534,28 @@ priv fn hl_tokens_into(mut out: Vec<StyledSpan>, src: str, toks: Vec<blood.LexTo
                 prev_fn = !prev_dot && k is blood.Keyword.Fn
                 in_ns = !prev_dot && k is blood.Keyword.Namespace
                 prev_dot = false
+                in_mod_path = false
             }
             blood.Tok.ExprHead { k } => {
                 let role = if prev_dot || next_colon { Role.Txt } else { role_for_expr_head(k) }
                 hl_push_range(mut out, src, lo, hi, role)
                 prev_dot = false
                 prev_fn = false
+                in_mod_path = false
             }
             blood.Tok.TypeHead { k } => {
                 let role = if prev_dot || next_colon { Role.Txt } else { role_for_type_head(k) }
                 hl_push_range(mut out, src, lo, hi, role)
                 prev_dot = false
                 prev_fn = false
+                in_mod_path = false
             }
             blood.Tok.Context { k } => {
                 let role = if prev_dot || next_colon { Role.Txt } else { role_for_context_word(k) }
                 hl_push_range(mut out, src, lo, hi, role)
                 prev_dot = false
                 prev_fn = false
+                in_mod_path = false
             }
             blood.Tok.Punct { p } => {
                 let role = if p is blood.Punct.At {
@@ -439,47 +568,59 @@ priv fn hl_tokens_into(mut out: Vec<StyledSpan>, src: str, toks: Vec<blood.LexTo
                 prev_dot = p is blood.Punct.Dot
                 prev_dot_lo = lo
                 if !(p is blood.Punct.Dot) { prev_fn = false }
+                in_mod_path = false
             }
             blood.Tok.Number => {
                 hl_push_range(mut out, src, lo, hi, Role.Num)
                 prev_dot = false
                 prev_fn = false
+                in_mod_path = false
             }
             blood.Tok.Quoted => {
                 hl_emit_quoted(mut out, src, lo, hi, depth)
                 prev_dot = false
                 prev_fn = false
+                in_mod_path = false
             }
             blood.Tok.Bytes | blood.Tok.CStr | blood.Tok.Char => {
                 hl_push_range(mut out, src, lo, hi, Role.Str)
                 prev_dot = false
                 prev_fn = false
+                in_mod_path = false
             }
             blood.Tok.Doc => {
                 hl_push_range(mut out, src, lo, hi, Role.Doc)
                 prev_dot = false
                 prev_fn = false
+                in_mod_path = false
             }
             blood.Tok.Pin => {
                 hl_push_range(mut out, src, lo, hi, Role.Pth)
                 prev_dot = false
                 prev_fn = false
+                in_mod_path = false
             }
             blood.Tok.Word => {
+                let cont_mod = (!prev_dot || in_mod_path) && hl_is_module_path_head(src, toks, i, base)
                 let role = if prev_fn && !(hl_starts_upper(src, lo, hi) && next_dot) {
+                    in_mod_path = false
                     Role.Fnn
                 } else if hl_starts_upper(src, lo, hi) {
+                    in_mod_path = false
                     if prev_dot && hl_is_leading_variant_dot(src, base, prev_dot_lo) {
                         Role.Var
                     } else {
                         Role.Ty
                     }
                 } else if !prev_dot && !next_colon && hl_is_prim_scalar(src[lo..hi]) {
+                    in_mod_path = false
                     Role.Ty
-                } else if !prev_dot && hl_is_module_path_head(src, toks, i, base) {
+                } else if cont_mod {
                     path_dots = 1u64
+                    in_mod_path = true
                     Role.Pth
                 } else {
+                    in_mod_path = false
                     Role.Txt
                 }
                 hl_push_range(mut out, src, lo, hi, role)
