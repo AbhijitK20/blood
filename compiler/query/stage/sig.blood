@@ -419,7 +419,20 @@ priv fn sig_params_used(target_sig: blood.Sig, n: u64) -> Vec<bool> {
     used
 }
 
-/// Match the bounds `blood.eval.plan_type_params` writes and the order the codec gives them.
+priv fn sig_bounds_imply_discard(env: view blood.Sigs, rows: Map<blood.ingest.Lineage, u32>, own_edges: [Option<blood.ingest.Lineage>], bounds: [blood.SigBound]) -> bool {
+    for b in bounds {
+        if b.args.len() != 0 { continue }
+        let .Some(lin) = sig_follow_path(env, rows, own_edges, b.target) else { continue }
+        let .Some(row) = sig_row_of(rows, lin) else { continue }
+        if blood.marker_trait_sig(env.sig_view(row.to_u64())) is .Some(m) && m.implies(blood.MarkerTrait.Discard) {
+            return true
+        }
+    }
+    false
+}
+
+/// Match the bounds and phantom `?Discard` relaxation `blood.eval.plan_type_params` writes, in
+/// the order the codec gives them.
 priv fn sig_derived_generics(env: view blood.Sigs, rows: Map<blood.ingest.Lineage, u32>, own_edges: [Option<blood.ingest.Lineage>], sig: blood.Sig, target: blood.SlotPath, args: [blood.TyId], self_ty: blood.TyId, slots: [blood.Slot]) -> Vec<blood.SigGeneric> fails { blood_core.ReadFault } {
     if sig.generics.len() == 0 || args.len() != 0 { return sig.generics.clone() }
     let self_idx = blood.Ordinal.index(self_ty)
@@ -433,10 +446,16 @@ priv fn sig_derived_generics(env: view blood.Sigs, rows: Map<blood.ingest.Lineag
     }
     let .Some(target_lin) = sig_follow_path(env, rows, own_edges, self_slot) else { return sig.generics.clone() }
     let .Some(target_row) = sig_row_of(rows, target_lin) else { return sig.generics.clone() }
-    let used = sig_params_used(env.sig_view(target_row.to_u64()), sig.generics.len())
+    let target_sig = env.sig_view(target_row.to_u64())
+    let is_nominal_data = target_sig.node is .Struct | .Enum
+    let used = sig_params_used(target_sig, sig.generics.len())
     let out: Vec<blood.SigGeneric> = []
     for k in 0..sig.generics.len() {
-        out.push(sig_derived_param_bounds(slots, sig.generics[k], target, used[k])?)
+        let g = sig.generics[k]
+        let relax_phantom = is_nominal_data && !used[k] && !sig_bounds_imply_discard(env, rows, own_edges, g.bounds.view_of())
+        let param = sig_derived_param_bounds(slots, g, target, used[k])?
+        if relax_phantom { param.linear = true }
+        out.push(move param)
     }
     out
 }
