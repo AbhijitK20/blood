@@ -7,6 +7,17 @@ priv struct Quant {
     contexts: u64
 }
 
+priv struct Config {
+    cols: u64
+    rows: u64
+    crc: bool
+    intra_only: bool
+    tables: Vec<Quant>
+}
+
+priv const MAX_SLICES: u64 = 256
+/// RFC 9043 §5: frames above 352x288 (101,376 px) cap each slice to a quarter of the raster.
+priv const RFC9043_MIN_MULTI_SLICE_PIXELS: u64 = 101_376
 priv const MAX_CONTEXTS: u64 = 32768
 priv const STATE_SIZE: u64 = 32
 priv const TABLE_SIZE: u64 = 5 * 256
@@ -94,7 +105,7 @@ priv fn read_quant(mut r: RangeReader, data: [u8]) -> Quant fails { Error } {
     Quant { values, contexts: (scale + 1) / 2 }
 }
 
-priv fn parse_config(record: [u8]) -> Vec<Quant> fails { Error } {
+priv fn parse_config(record: [u8]) -> Config fails { Error } {
     if record.len() < 6 { fail .Truncated }
     if parity(record) != 0 { fail .ChecksumMismatch }
     let data = record[..record.len() - 4]
@@ -115,7 +126,13 @@ priv fn parse_config(record: [u8]) -> Vec<Quant> fails { Error } {
     if horizontal != 1 || vertical != 1 || extra != 0 { fail .Unsupported }
     let columns_minus_one = read_symbol(mut r, data, mut states, .Unsigned)?
     let rows_minus_one = read_symbol(mut r, data, mut states, .Unsigned)?
-    if columns_minus_one != 1 || rows_minus_one != 1 { fail .Unsupported }
+    if columns_minus_one < 0 || rows_minus_one < 0 { fail .Malformed }
+    if columns_minus_one >= MAX_SLICES.to_i32() || rows_minus_one >= MAX_SLICES.to_i32() {
+        fail .Unsupported
+    }
+    let cols = columns_minus_one.to_u64() + 1
+    let rows = rows_minus_one.to_u64() + 1
+    if cols * rows > MAX_SLICES { fail .Unsupported }
     let count = read_symbol(mut r, data, mut states, .Unsigned)?.to_u64()
     if count < 1 || count > 8 { fail .Malformed }
     let tables: Vec<Quant> = Vec.with_capacity(count)
@@ -125,9 +142,9 @@ priv fn parse_config(record: [u8]) -> Vec<Quant> fails { Error } {
     }
     let crc = read_symbol(mut r, data, mut states, .Unsigned)?
     let intra = read_symbol(mut r, data, mut states, .Unsigned)?
-    if crc != 1 || intra != 1 { fail .Unsupported }
+    if (crc != 0 && crc != 1) || (intra != 0 && intra != 1) { fail .Unsupported }
     // RFC 9043 §4.3.1 requires readers to ignore future fields here.
-    tables
+    Config { cols, rows, crc: crc == 1, intra_only: intra == 1, tables }
 }
 
 /// RFC 9043 §4.9.3, MSB-first parity with initial remainder zero.

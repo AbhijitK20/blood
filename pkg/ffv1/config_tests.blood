@@ -24,12 +24,13 @@ priv fn malformed_run_config() -> Vec<u8> {
     w.bytes
 }
 
-priv fn parse_config_result(data: [u8]) -> Result<Vec<Quant>, Error> {
+priv fn parse_config_result(data: [u8]) -> Result<Config, Error> {
     try { .Ok(parse_config(data)?) } catch { e => .Err(e) }
 }
 
 test "config parses FFmpeg reference tables with two context sets" {
-    let tables = parse_config(FFMPEG_REFERENCE_CONFIG)?
+    let cfg = parse_config(FFMPEG_REFERENCE_CONFIG)?
+    let tables = cfg.tables
     assert tables.len() == 2
     assert tables.get_view(0).is_some()
     if tables.get_view(0) is .Some(q0) {
@@ -84,7 +85,9 @@ test "encoder config and quant agree and round-trip" {
     let enc = configuration()
     assert enc.len() > 4
     assert parity(enc.view_of()) == 0
-    let tables = parse_config(enc)?
+    let cfg = parse_config(enc)?
+    assert cfg.cols == 2 && cfg.rows == 2 && cfg.crc && cfg.intra_only
+    let tables = cfg.tables
     assert tables.len() == 1
     assert tables.get_view(0).is_some()
     if tables.get_view(0) is .Some(p) {
@@ -121,6 +124,6 @@ test "configuration accepts implicit zero bytes in Closed mode" {
 
 test "compatible micro-versions retain the version 3 fields" {
     let later = std.text.from_hex("5640c54dff8312879c8497c3cf9094c9da275d70df90338e1f91") ?? []
-    let q = parse_config(later)?
-    assert q.len() == 1 && q[0].contexts == 666
+    let cfg = parse_config(later)?
+    assert cfg.tables.len() == 1 && cfg.tables[0].contexts == 666
 }
