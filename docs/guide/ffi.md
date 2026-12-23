@@ -55,7 +55,7 @@ blood build app.main --target wasm32-unknown-unknown -o app.wasm
 blood build lib --target wasm32-unknown-unknown --emit cdylib -o lib.wasm
 ```
 
-Use `wasm32-unknown-unknown`: `wasm32-wasip1` links only code that makes no system calls, so even printing fails. SIMD128 is on (`BLOOD_CPU=-mno-simd128` turns it off). Allowed `ld_flags`: `-pthread`, `--allow-undefined`, `--export-memory`, attached `-L<dir>`, `-Wl,-rpath,<dir>`. For any other linker flag, point `BLOOD_WASM_LD` at a script:
+Use `wasm32-unknown-unknown` for freestanding modules. Use `wasm32-wasip1` with a WASI Preview 1 host to read and write standard streams through `std.sys.Stdio`. Other system calls may still fail to link. SIMD128 is on (`BLOOD_CPU=-mno-simd128` turns it off). Allowed `ld_flags`: `-pthread`, `--allow-undefined`, `--export-memory`, attached `-L<dir>`, `-Wl,-rpath,<dir>`. For any other linker flag, point `BLOOD_WASM_LD` at a script:
 
 ```sh
 #!/bin/sh
