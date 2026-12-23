@@ -235,15 +235,12 @@ priv fn ne_check_free(page: [u8], low: u64, usable: u64, gap: u64, content: u64,
     SlabFree { top: m.top.to_u64(), nfrag: m.nfrag.to_u64(), merged: m.plan.size.to_u64(), max_fb, free, cur: after_nxt, prev, seen, after_kept: m.after_kept, plan: m.plan }
 }
 
-/// Fused single-walk validation of a leaf Remove and (for non-root pages) SQLite's
-/// 2/3-free quiet threshold. When `known_free` is `.Some(f)` (already validated by
-/// an earlier full walk of this exact frame version), the tail past `first` is
-/// skipped. Writes the post-remove exact free-byte count into `out_free` whenever known.
 /// 16-bucket index `0..=15` covering `[0, usable)` (`off >> 8` for standard 4 KiB pages).
 @inline(always) @overflow(wrap)
 priv fn fb_hint16_bucket(off: u64, usable: u64) -> u64 {
     if usable == 4096u64 {
-        (off >> 8u64) & 15u64
+        let b = off >> 8u64
+        if b < 16u64 { b } else { 15u64 }
     } else if usable == 0u64 {
         0u64
     } else {
@@ -465,6 +462,10 @@ priv fn slab_check_remove_uncached(page: [u8], id: PageId, g: Geometry, spec: Tr
     .Some(plan)
 }
 
+/// Fused single-walk validation of a leaf Remove and (for non-root pages) SQLite's
+/// 2/3-free quiet threshold. When `known_free` is `.Some(f)` (already validated by
+/// an earlier full walk of this exact frame version), the tail past `first` is
+/// skipped. Writes the post-remove exact free-byte count into `out_free` whenever known.
 priv fn slab_check_remove_counted(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, node: Node,
                              slot: u32, begin: u64, stored: u64, known_free: Option<u32>,
                              mut out_free: Option<u32>) -> Option<FreePlan> fails { Error } {
@@ -482,6 +483,7 @@ priv fn slab_check_remove_counted(page: [u8], id: PageId, g: Geometry, spec: Tre
     let seeded = false
     slab_check_remove_uncached(page, id, g, spec, node, slot, begin, stored, mut out_free, mut seed, mut seeded)?
 }
+
 /// Validate a leaf Remove and (for non-root pages) SQLite's 2/3-free quiet
 /// threshold in one freeblock walk. Returns .None when the leaf must rebalance.
 priv fn slab_check_remove(page: [u8], id: PageId, g: Geometry, spec: TreeSpec, node: Node,

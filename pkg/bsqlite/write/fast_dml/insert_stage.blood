@@ -409,12 +409,13 @@ priv fn fd_walk(mut s: Session, fast: FastUpdateScan, q: Query, range: RowRange,
 /// integer class histograms of `table` from a 1-byte-header local record (<= 8 fields)
 /// without decoding into `Rec` or `WriteRow`. Returns `0..=8` on success, or `-1` to fall
 /// back to `checked_record` + `fd_class_row` + `mu_account` (including on `.Same`/
-/// `.Delta`, `.Collecting`, non-integer retirement, missing trailing columns,
+/// `.Delta`/`.Unavailable`, `.Collecting`, non-integer retirement, missing trailing
+/// columns on tracked `.Ready` fields,
 /// multi-byte varints, >8 fields, >8 tracked classes, or any corrupt/reserved tag).
 @inline(always) @overflow(wrap)
 priv fn fd_delete_class_slots(facts: Evidence, t: Table, primary: TreeSpec, table: TableId,
                          id: i64, record: [u8], mut slots: [u32; 8]) -> i32 {
-    if CLASS_BUCKETS == 0u64 || CLASS_BUCKETS > 65536u64 || (CLASS_BUCKETS & (CLASS_BUCKETS - 1u64)) != 0u64 { return -1i32 }
+    if CLASS_BUCKETS < 2u64 || CLASS_BUCKETS > 65536u64 || (CLASS_BUCKETS & (CLASS_BUCKETS - 1u64)) != 0u64 { return -1i32 }
     let .Active(active) = facts.current else { return -1i32 }
     if record.len == 0u64 || record.len >= MAX_PAGE_SIZE { return -1i32 }
     let hdr_len = record[0u64].to_u64()

@@ -193,6 +193,7 @@ priv fn tr_lc_fb_seed(mut tmp: TreeWork, leaf: PageId, seed: [u16; 16], usable: 
 
 /// Update `leaf`'s already-valid 16-lane freeblock-offset hints in place after
 /// `slab_remove` applied `fp` (only touching lanes in the affected offset range).
+/// Caller must have observed `LC_HAS_FB` on `leaf` immediately before `tr_lc_update` cleared it.
 @inline @overflow(wrap)
 priv fn tr_lc_fb_apply(mut tmp: TreeWork, leaf: PageId, usable: u64, count: u64, fp: FreePlan, link: u32) {
     if count <= 1u64 || tmp.lc_entries.len() != LC_SLOTS || tmp.lc_gen == 0u32 ||

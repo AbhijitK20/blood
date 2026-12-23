@@ -957,7 +957,7 @@ test "slab_check_remove_known matches uncached and keeps every 16-lane hint on a
     assert (try slab_check_remove_known(bad.view_of(), pg(3), g5, sp, bn, 0, 200, 12, 180u32, [], mut lnk)) is .Err(.Corrupt)
 }
 
-test "fast_delete inline class-count decrement matches slow path across widths, NULLs, and retirement" {
+test "fast_delete inline class-count decrement matches slow path across widths, NULLs, and fallbacks" {
     provide { std.sys.MemFs } {
         let fast = w8_open("/fd_del_cls_fast.db", true)?
         defer Database.close(move fast)
@@ -977,37 +977,72 @@ test "fast_delete inline class-count decrement matches slow path across widths, 
             w8_exec_args(mut fast, "INSERT INTO t VALUES(?1, ?2, ?3, ?4)", [OwnedVal.Int(id), a.clone(), b.clone(), note.clone()])?
             w8_exec_args(mut slow, "INSERT INTO t VALUES(?1, ?2, ?3, ?4)", [OwnedVal.Int(id), a, b, note])?
         }
-        // Delete rows with 1-byte NULL/int/text/real mix inside the same transaction (`.Delta` -> `.Active`).
-        for id in [1i64, 2i64, 3i64, 4i64, 5i64, 16i64, 11i64, 12i64, 999i64] {
+        // Delete rows covering NULL and all integer serial types (1..=6, 8, 9), including int24
+        // (id = 7, 8, 10), while evidence is live and .Active (before any SAVEPOINT rollback).
+        for id in [1i64, 2i64, 3i64, 4i64, 5i64, 6i64, 7i64, 8i64, 10i64, 16i64, 999i64] {
             w8_exec_args(mut fast, "DELETE FROM t WHERE id = ?1", [OwnedVal.Int(id)])?
             w8_exec_args(mut slow, "DELETE FROM t WHERE id = ?1", [OwnedVal.Int(id)])?
         }
         assert w8_evidence_eq(fast.session.facts, slow.session.facts)
-        // Confirm the table actually had active tracked class histograms (so the inline path ran).
         let saw_ready = match fast.session.facts.current {
             .Active(cs) => for c in cs.view_of() { if c.state is .Ready { break true } } else { false },
             _ => false,
         }
         assert saw_ready
-        // Also test SAVEPOINT / ROLLBACK TO and interleaved UPDATE invalidation of lc_fb hints.
+        // Directly verify fd_delete_class_slots accepts a valid 4-field 1-byte-header record
+        // and falls back (-1) on missing tracked .Ready trailing fields, reserved tags,
+        // >8 fields, and non-integer values in a tracked column.
+        if fast.session.catalog is .Some(cat) {
+            let tid = TableId { raw: 0 }
+            let tbl = cat.schema.tables[0]
+            let pri = cat.trees[cat.tables[0].primary.raw]
+            let slots: [u32; 8] = [0u32; 8]
+            let ok_rec: [u8; 5] = [5u8, 0u8, 9u8, 8u8, 0u8]
+            assert fd_delete_class_slots(fast.session.facts, tbl, pri, tid, 42i64, ok_rec, mut slots) == 2i32
+            assert (slots[0] & 0xFFFFu32) == 1u32 && (slots[1] & 0xFFFFu32) == 0u32
+            let short_rec: [u8; 3] = [3u8, 0u8, 9u8]
+            assert fd_delete_class_slots(fast.session.facts, tbl, pri, tid, 42i64, short_rec, mut slots) == -1i32
+            let res_rec: [u8; 5] = [5u8, 0u8, 10u8, 8u8, 0u8]
+            assert fd_delete_class_slots(fast.session.facts, tbl, pri, tid, 42i64, res_rec, mut slots) == -1i32
+            let wide_rec: [u8; 10] = [10u8, 0u8, 8u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+            assert fd_delete_class_slots(fast.session.facts, tbl, pri, tid, 42i64, wide_rec, mut slots) == -1i32
+            let text_rec: [u8; 7] = [5u8, 0u8, 16u8, 8u8, 0u8, 104u8, 105u8]
+            assert fd_delete_class_slots(fast.session.facts, tbl, pri, tid, 42i64, text_rec, mut slots) == -1i32
+        } else {
+            assert false
+        }
+        // Verify equal-size in-place UPDATE on a live cached leaf strips LC_HAS_FB via tr_lc_update.
+        let leaf_idx = LC_SLOTS
+        for i in 0u64..fast.session.tree.lc_entries.len() {
+            let e = fast.session.tree.lc_entries[i]
+            if e.gen == fast.session.tree.lc_gen && e.free_bytes != LC_NO_FREE && (e.free_bytes & LC_HAS_FB) != 0u32 {
+                leaf_idx = i; break
+            }
+        }
+        assert leaf_idx < LC_SLOTS
+        w8_exec_args(mut fast, "UPDATE t SET a = ?2 WHERE id = ?1", [OwnedVal.Int(11i64), OwnedVal.Int(1000000i64)])?
+        w8_exec_args(mut slow, "UPDATE t SET a = ?2 WHERE id = ?1", [OwnedVal.Int(11i64), OwnedVal.Int(1000000i64)])?
+        let after_upd = fast.session.tree.lc_entries[leaf_idx]
+        assert after_upd.free_bytes == LC_NO_FREE || (after_upd.free_bytes & LC_HAS_FB) == 0u32
+        assert w8_evidence_eq(fast.session.facts, slow.session.facts)
+        // Verify SAVEPOINT / ROLLBACK TO parity both before and after rollback (rows 12, 13, 14 survive rollback).
         let _ = fast.exec("SAVEPOINT sp1")?
         let _ = slow.exec("SAVEPOINT sp1")?
-        for id in [6i64, 7i64, 8i64] {
+        for id in [12i64, 13i64, 14i64] {
             w8_exec_args(mut fast, "DELETE FROM t WHERE id = ?1", [OwnedVal.Int(id)])?
             w8_exec_args(mut slow, "DELETE FROM t WHERE id = ?1", [OwnedVal.Int(id)])?
         }
+        assert w8_evidence_eq(fast.session.facts, slow.session.facts)
         let _ = fast.exec("ROLLBACK TO sp1; RELEASE sp1")?
         let _ = slow.exec("ROLLBACK TO sp1; RELEASE sp1")?
-        w8_exec_args(mut fast, "UPDATE t SET a = ?2 WHERE id = ?1", [OwnedVal.Int(9i64), OwnedVal.Int(-42i64)])?
-        w8_exec_args(mut slow, "UPDATE t SET a = ?2 WHERE id = ?1", [OwnedVal.Int(9i64), OwnedVal.Int(-42i64)])?
-        for id in [9i64, 10i64, 13i64, 14i64, 15i64] {
+        for id in [9i64, 15i64] {
             w8_exec_args(mut fast, "DELETE FROM t WHERE id = ?1", [OwnedVal.Int(id)])?
             w8_exec_args(mut slow, "DELETE FROM t WHERE id = ?1", [OwnedVal.Int(id)])?
         }
         let _ = fast.exec("COMMIT")?
         let _ = slow.exec("COMMIT")?
         assert w8_evidence_eq(fast.session.facts, slow.session.facts)
-        // Exercise ADD COLUMN (missing trailing field fallback) and lc_gen wraparound clearing lc_fb.
+        // Verify ALTER TABLE ADD COLUMN + DELETE parity and lc_gen wraparound clearing lc_fb.
         let _ = fast.exec("INSERT INTO t VALUES(100, 7, 8, 9), (101, 10, 11, 12)")?
         let _ = slow.exec("INSERT INTO t VALUES(100, 7, 8, 9), (101, 10, 11, 12)")?
         let _ = fast.exec("ALTER TABLE t ADD COLUMN c INT DEFAULT 7")?
@@ -1016,10 +1051,9 @@ test "fast_delete inline class-count decrement matches slow path across widths, 
         let _ = slow.exec("BEGIN")?
         w8_exec_args(mut fast, "DELETE FROM t WHERE id = ?1", [OwnedVal.Int(100i64)])?
         w8_exec_args(mut slow, "DELETE FROM t WHERE id = ?1", [OwnedVal.Int(100i64)])?
-        // Rows 6, 7, 8 remain after ROLLBACK TO sp1, so DELETE 100/101 stay on a multi-row leaf.
         assert fast.session.tree.lc_entries.len() == LC_SLOTS
-        let had_fb = fast.session.tree.lc_fb.len() == LC_SLOTS * LC_FB_LANES
-        if had_fb { fast.session.tree.lc_fb[0] = 0xbeefu16 }
+        assert fast.session.tree.lc_fb.len() == LC_SLOTS * LC_FB_LANES
+        fast.session.tree.lc_fb[0] = 0xbeefu16
         fast.session.tree.lc_gen = std.u32.MAX
         fast.session.tree.lc_mutation = Epoch { raw: fast.session.tree.lc_mutation.raw.wrapping_add(1u64) }
         w8_exec_args(mut fast, "DELETE FROM t WHERE id = ?1", [OwnedVal.Int(101i64)])?
@@ -1027,7 +1061,15 @@ test "fast_delete inline class-count decrement matches slow path across widths, 
         let _ = fast.exec("COMMIT")?
         let _ = slow.exec("COMMIT")?
         assert fast.session.tree.lc_gen == 1u32
-        assert fast.session.tree.lc_fb.len() == 0 || (had_fb && fast.session.tree.lc_fb[0] == 0u16)
+        assert fast.session.tree.lc_fb.len() == 0 || fast.session.tree.lc_fb[0] == 0u16
         assert w8_evidence_eq(fast.session.facts, slow.session.facts)
+        // Verify class_counts_dec decrements a nonzero bucket and retires on underflow.
+        let buckets = Vec.filled(CLASS_BUCKETS, 0u16)
+        buckets[3] = 2u16
+        let cc: ClassCounts = .Ready(move buckets)
+        class_counts_dec(mut cc, 3u64)
+        assert match cc { .Ready(v) => v[3] == 1u16, _ => false }
+        class_counts_dec(mut cc, 0u64)
+        assert cc is .Unavailable
     }
 }
