@@ -1478,11 +1478,15 @@ test "checker aggregate fills refined fields with proved defaults" {
     assert !made.cfg.ops.rows.any(|op| op is blood.cfg.Op.Call)
 }
 
+test "checker aggregate preserves signed literal defaults on refined fields" {
+    let _ = seal_check_last("namespace t;\ntype Positive = i64 where self > 0\nstruct R { limit: Positive = 5i64 }")?
+}
+
 test "checker aggregate rejects invalid refined defaults at the field even without a constructor" {
     let head = "namespace t;\ntype Small = u8 where self <= 5\n"
     let opaque = "namespace t;\ntype Even = u8 where self % 2 == 0\nstruct R { most: Even = 3 }"
     assert pv_status(opaque).starts_with("rej:type_mismatch")
-    for value in ["6", "Small(6)"] {
+    for value in ["6", "6u8", "Small(6)", "Small(6u8)"] {
         assert try { let _ = seal_check_last("${head}struct R { most: Small = $value }")?; false } catch {
             blood.Rejected { diags } => diags.len() == 1 && diags[0].code is blood.Code.ContractViolationStatic && diags[0].site is blood.Site.Expr
             _ => ?
