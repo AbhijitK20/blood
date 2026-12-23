@@ -289,3 +289,53 @@ test "decoder handles multi-cell slices, 16x16 grids, and rejects missing or ove
     let d_over = Decoder.new(over_cif, configuration())?
     assert packet_result(d_over, over_merged) is .Err(.Malformed)
 }
+
+@budget(max_heap_allocs: 0)
+priv fn reject_packet_zero_alloc(d: Decoder, pkt: [u8]) -> Result<Vec<u8>, Error> {
+    try { .Ok(d.decode(pkt)?) } catch { e => .Err(e) }
+}
+
+test "Golomb-Rice and custom-table decoders reject invalid packets with zero heap allocation" {
+    let s16 = Size { width: 16, height: 16 }
+    let d_rice = Decoder.new(s16, make_coder_config(0, 0, 0, 0))?
+    let d_tab = Decoder.new(s16, make_coder_config(2, 1, 0, 0))?
+    // 2-byte range header payload fails Rice min_len (1 + ceil(32/8) = 5) with 0 allocs.
+    let short_rice: [u8; 5] = [0x00u8, 0x00, 0x00, 0x00, 0x02]
+    assert reject_packet_zero_alloc(d_rice, short_rice) is .Err(.Malformed)
+    let short_tab: [u8; 5] = [0x00u8, 0x00, 0x00, 0x00, 0x02]
+    assert reject_packet_zero_alloc(d_tab, short_tab) is .Err(.Malformed)
+}
+
+test "Golomb-Rice discards header sentinel bit and rejects noncanonical escapes and bad padding" {
+    let s16 = Size { width: 16, height: 16 }
+    let cfg_r = std.text.from_hex("562b84fb8e65a37ce4327ddf39432f56dea8d8f3e8895cc337434f31a9e7f73d9cb6d3bf75032e819c26") ?? []
+    let d_r = Decoder.new(s16, cfg_r)?
+
+    // RFC 9043 §3.8.1.1.1: sentinel bit decodes as 1 due to following 0xff Rice byte; must be discarded.
+    let pkt_s1 = std.text.from_hex("fc22fdfffffffffffffffe00000b0004d60e76") ?? []
+    assert std.enc.hex_32(std.crypto.sha256(d_r.decode(pkt_s1)?)) == "a1a4f5721c1c4610af7f71078f3a68c330536d679803b0e0507ee8dc10c5dfca"
+
+    // RFC 9043 §3.8.2.1.2: canonical vs noncanonical ESC (k=2, u=11).
+    let pkt_canon = std.text.from_hex("fc1580fffffffffffffffdce00000c0085ace436") ?? []
+    assert std.enc.hex_32(std.crypto.sha256(d_r.decode(pkt_canon)?)) == "7f8fa8b3445606ab48f9a21f0cc300e2cc753b19c53918e9bf4337ff054c302f"
+    let pkt_noncanon = std.text.from_hex("fc1580fffffffffffffffdc0000000000e000b2ecb4b") ?? []
+    assert packet_result(d_r, pkt_noncanon) is .Err(.Malformed)
+
+    // Nonzero padding bits, trailing bytes, and escaped u > 255 are Malformed.
+    let br_pad = BitReader { pos: 7, end: 8 }
+    let r_pad: Result<u8, Error> = try { finish_rice_slice(mut br_pad, [0x01u8])?; .Ok(0u8) } catch { e => .Err(e) }
+    assert r_pad is .Err(.Malformed)
+    let br_trail = BitReader { pos: 8, end: 16 }
+    let r_trail: Result<u8, Error> = try { finish_rice_slice(mut br_trail, [0x00u8, 0x00u8])?; .Ok(0u8) } catch { e => .Err(e) }
+    assert r_trail is .Err(.Malformed)
+    let st = VlcState {}
+    let br_esc = BitReader { pos: 0, end: 24 }
+    let r_esc: Result<i32, Error> = try { .Ok(read_vlc_symbol(mut br_esc, [0x00u8, 0x0fu8, 0x50u8], mut st)?) } catch { e => .Err(e) }
+    assert r_esc is .Err(.Malformed)
+    // k=0: 12 zeros + esc=0 => u=11 (noncanonical, (11>>0)<12) rejected; esc=1 => u=12 accepted.
+    let br_k0_bad = BitReader { pos: 0, end: 24 }
+    let r_k0_bad: Result<u64, Error> = try { .Ok(read_ur_golomb(mut br_k0_bad, [0x00u8, 0x00u8, 0x00u8], 0)?) } catch { e => .Err(e) }
+    assert r_k0_bad is .Err(.Malformed)
+    let br_k0_ok = BitReader { pos: 0, end: 24 }
+    assert read_ur_golomb(mut br_k0_ok, [0x00u8, 0x00u8, 0x10u8], 0)? == 12
+}

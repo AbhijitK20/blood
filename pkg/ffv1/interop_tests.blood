@@ -102,3 +102,26 @@ test "FFmpeg multi-slice, no-CRC, non-mod4, and intra=0 keyframe packets match s
     let r_g1 = try { let _ = d_g.decode(pkt_g1)?; Error.Malformed } catch { e => e }
     assert r_g1 == .Unsupported
 }
+
+test "FFmpeg Golomb-Rice (coder 0) and custom range_tab (coder 2) decode bit-exact" {
+    let want_16 = "7496a5837480a949a4342dc0c41f2ea8091d62935b9cebb76eb76a3f84e1cba4"
+    let s16 = Size { width: 16, height: 16 }
+
+    // FFmpeg 6.1 -coder rice (default), 16x16, 1 slice, CRC on.
+    let cfg_r = std.text.from_hex("562b84fb8e65a37ce4327ddf39432f56dea8d8f3e8895cc337434f31a9e7f73d9cb6d3bf75032e819c26") ?? []
+    let pkt_r = std.text.from_hex("fc158000043caf00036bfc001e60000eb19ff4b318c630794000578000ab1ffd8678122001dd240015915000dc806944003b4003b4003b6315605b08f858001b14f0001c8001c8ec3b000764ac32260e221c6851a0c583cccc64f48305bf7041b321a032e87c609700026248eb07cbcd237000ac4ecbc00099000488e52094ce340000ea50000d400041005c053080240e01c9fa350002cb0002e8e000ac001de0005e000f0000a4000c800185000282480004a000550410004994001c0016c0016a1056800128010000901e0043c1b2110000cb1000d302b0dc218024001060969fc650002d48000ef40006b00089000630003e0006e1c001fa03c93900019ac613d86500019040003884f611000770005b3890008000fe00011800393ba9a8") ?? []
+    let d_r = Decoder.new(s16, cfg_r)?
+    assert std.enc.hex_32(std.crypto.sha256(d_r.decode(pkt_r)?)) == want_16
+
+    // FFmpeg 6.1 -coder rice, solid gray 32x16 (exercises run mode).
+    let s32x16 = Size { width: 32, height: 16 }
+    let pkt_run = std.text.from_hex("fc158000077cafffffff9fffffffc001e92bffe7ffff9fbfffefffff00001c0015390775") ?? []
+    let d_run = Decoder.new(s32x16, cfg_r)?
+    assert std.enc.hex_32(std.crypto.sha256(d_run.decode(pkt_run)?)) == "58bd05f00eb77562b188cb5c3496bd3f556d55bf9796a89dc0cdd467f9920c9e"
+
+    // FFmpeg 6.1 -coder range_tab (RFC 9043 Figure 25 custom transitions), 16x16.
+    let cfg_t = std.text.from_hex("56061e2ffdb846d7709730018601eee11ce6bd454db5382774d82e107d75c5aae33d602cd88683fe5b47b10fc55ef17bff8178b57dc1212221be19c651d9310f08b67f7ab2c9dcca599ec7ddfde33307c787ddee7487e265c4fbfcd4c01ccd25e4684ad70edf1a5235be5667fe306fbe96c56002384c2e17c2334d3d63a079d1300a50489dbab46ddf204ce365a7a2219de799321bddc813c8b518225a021c86a192a926766ad0810215190386fb812a8e20f240c2f7b81e3dcbf220b364") ?? []
+    let pkt_t = std.text.from_hex("efcac60c65c9de5da90f16b953737b13558c16ff28fa4bab578cfd88b8ca7ef72d1b36b88db82a0a1748c5cf2cc526a8aef03ce18015bbcfe77932646ebacfb54f773c6f723ab8bd1490eaa4919f03acd6fed0bb27b97d35319d83863090ba8983333a49cd59dbd6eec195be1876b147cf5b3cae2f43a2656f90fd9bab96ae135645f454267bdcf391ace76b59feed848897a5d269d7832bc45054bdeb1b50be1a4694bddb6a7571dbeda42afcc688b44689f39c7f33ae701e62485ddd67752d193876c3f3572c0000c700691fa52a") ?? []
+    let d_t = Decoder.new(s16, cfg_t)?
+    assert std.enc.hex_32(std.crypto.sha256(d_t.decode(pkt_t)?)) == want_16
+}

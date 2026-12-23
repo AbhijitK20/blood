@@ -34,6 +34,8 @@ pub struct Decoder {
     priv rows: u64
     priv crc: bool
     priv intra_only: bool
+    priv coder: Coder
+    priv max_bits_per_byte: u64
     priv tables: Vec<Quant>
 }
 
@@ -50,6 +52,8 @@ pub fn Decoder.new(size: Size, record: [u8]) -> Decoder fails { Error } {
         rows: cfg.rows,
         crc: cfg.crc,
         intra_only: cfg.intra_only,
+        coder: cfg.coder,
+        max_bits_per_byte: cfg.max_bits_per_byte,
         tables: cfg.tables,
     }
 }
