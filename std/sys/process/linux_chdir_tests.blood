@@ -16,6 +16,30 @@ priv fn lc_read_cstrs(buf: std.bytes.Bytes, offs: Vec<u64>) -> Vec<str> {
     out
 }
 
+priv fn lc_hex_digit(b: u8) -> Option<u64> {
+    if b >= 48u8 && b <= 57u8 { return Option.Some((b - 48u8).to_u64()) }
+    if b >= 97u8 && b <= 102u8 { return Option.Some((b - 87u8).to_u64()) }
+    if b >= 65u8 && b <= 70u8 { return Option.Some((b - 55u8).to_u64()) }
+    Option.None
+}
+
+priv fn lc_sigblk_has_bit(line: str, bit: u64) -> bool {
+    let prefix: str = "SigBlk:";
+    if !line.starts_with(prefix) || bit >= 64u64 { return false }
+    let i: u64 = prefix.len;
+    while i < line.len && (line.byte(i) == 32u8 || line.byte(i) == 9u8) { i += 1u64 }
+    if i >= line.len { return false }
+    let val: u64 = 0u64;
+    let digits: u64 = 0u64;
+    while i < line.len {
+        match lc_hex_digit(line.byte(i)) {
+            Option.Some(d) => { val = (val << 4u64) | d; digits += 1u64; i += 1u64 },
+            Option.None => break,
+        }
+    }
+    digits > 0u64 && (val & (1u64 << bit)) != 0u64
+}
+
 test "linux_append_path_candidates matches posix_spawnp PATH splitting" {
     let b1: std.bytes.Bytes = std.bytes.Bytes.new();
     let o1: Vec<u64> = [];
@@ -45,6 +69,12 @@ test "linux_append_path_candidates matches posix_spawnp PATH splitting" {
     let o5: Vec<u64> = [];
     assert linux_append_path_candidates(mut b5, mut o5, "sh", Option.Some(huge[0u64..huge.len()]))
     assert lc_read_cstrs(b5, o5) == ["/bin/sh"]
+
+    assert lc_sigblk_has_bit("SigBlk:\t0000000000800000", 23u64)
+    assert lc_sigblk_has_bit("SigBlk:\t0000000000810000", 23u64)
+    assert !lc_sigblk_has_bit("SigBlk:\t0000000000000000", 23u64)
+    assert !lc_sigblk_has_bit("SigBlk:", 23u64)
+    assert !lc_sigblk_has_bit("other", 23u64)
 }
 
 test "linux_fork_exec_in_dir spawns in cwd without mutating parent cwd and reports errors" {
@@ -172,9 +202,12 @@ test "linux_fork_exec_in_dir spawns in cwd without mutating parent cwd and repor
         let nm_pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 };
         assert linux_fork_exec_in_dir(mut nm_pid, bad_child, nomatch_cmd, SpawnStdin.Null, false, SpawnGroup.None, ["blood_definitely_missing_bin_278"], []) == std.os.ENOENT
 
-        // 7. Masked signal set propagates to child (`SigBlk` includes SIGUSR1=10 -> bit 9 -> 0x200).
+        // 7. Masked signal set propagates to child matching `posix_spawnp` (SIGXCPU=24 -> bit 23).
+        let sig_bit: u64 = 23u64;
         let mask: std.sys.SigSet = std.sys.SigSet { words: [0u64; 16] };
-        mask.words[0] = 1u64 << 9u64;
+        mask.words[0] = 1u64 << sig_bit;
+        let probe_argv: Vec<str> = ["/bin/sh", "-c", "exec grep '^SigBlk:' /proc/self/status"];
+        let probe_env: Vec<str> = ["PATH=/usr/bin:/bin"];
         let m_cmd: std.sys.Command = std.sys.command("/bin/sh");
         std.sys.in_dir(mut m_cmd, dir.clone());
         m_cmd.stdout = std.sys.Stream.Capture {};
@@ -187,7 +220,7 @@ test "linux_fork_exec_in_dir spawns in cwd without mutating parent cwd and repor
         };
         pipe_into(mut m_child.out, "/bin/sh")?;
         let m_pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 };
-        let m_rc: i32 = linux_fork_exec_in_dir(mut m_pid, m_child, m_cmd, SpawnStdin.Null, false, SpawnGroup.Masked { mask }, ["/bin/sh", "-c", "grep '^SigBlk:' /proc/self/status"], ["PATH=/usr/bin:/bin"]);
+        let m_rc: i32 = linux_fork_exec_in_dir(mut m_pid, m_child, m_cmd, SpawnStdin.Null, false, SpawnGroup.Masked { mask }, probe_argv.clone(), probe_env.clone());
         assert m_rc == 0i32 && m_pid.value > 0i32
         close_write(mut m_child.out);
         m_child.phase = std.sys.ChildPhase.Spawned { pid: m_pid };
@@ -196,7 +229,34 @@ test "linux_fork_exec_in_dir spawns in cwd without mutating parent cwd and repor
         let me: Vec<u8> = [];
         drain(mut m_child, "/bin/sh", std.sys.MAX_CAPTURE_BYTES, mut mo, mut me)?;
         let _ = abandon(mut m_child);
-        assert std.sys.decode_utf8_lossy(mo).contains("0000000000000200")
+        let fork_blk: str = std.sys.decode_utf8_lossy(mo).trim();
+
+        let s_child: std.sys.Child = std.sys.Child {
+            actions: std.sys.SpawnActions { words: [0; 12] },
+            out: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            err: std.sys.PipeEnds { read: std.sys.PipeEnd.Closed, write: std.sys.PipeEnd.Closed },
+            phase: std.sys.ChildPhase.Built,
+            budget: std.sys.RunBudget { started: std.rt.monotonic_ns(), limit_ns: 0u64 },
+        };
+        pipe_into(mut s_child.out, "/bin/sh")?;
+        assert std.sys.ProcSys.actions_init(mut s_child.actions) == 0i32
+        s_child.actions_live = true;
+        assert std.sys.ProcSys.actions_dup(mut s_child.actions, raw_of(s_child.out.write), 1i32) == 0i32
+        let s_pid: std.sys.SpawnPid = std.sys.SpawnPid { value: 0 };
+        let s_rc: i32 = spawn_in(mut s_pid, "/bin/sh", s_child.actions, SpawnGroup.Masked { mask }, probe_argv, probe_env);
+        close_actions(mut s_child);
+        assert s_rc == 0i32 && s_pid.value > 0i32
+        close_write(mut s_child.out);
+        s_child.phase = std.sys.ChildPhase.Spawned { pid: s_pid };
+        s_child.grouped = true;
+        let so: Vec<u8> = [];
+        let se: Vec<u8> = [];
+        drain(mut s_child, "/bin/sh", std.sys.MAX_CAPTURE_BYTES, mut so, mut se)?;
+        let _ = abandon(mut s_child);
+        let spawn_blk: str = std.sys.decode_utf8_lossy(so).trim();
+        assert fork_blk == spawn_blk
+        let check_msg: str = if lc_sigblk_has_bit(fork_blk, sig_bit) { "ok" } else { fork_blk.clone() };
+        assert check_msg == "ok"
 
         let _ = try std.os.remove_all(dir);
     }
