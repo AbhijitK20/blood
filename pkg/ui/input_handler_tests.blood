@@ -85,6 +85,15 @@ priv fn app_on_hide_drag(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> 
     cmds
 }
 
+priv fn app_on_hide_slide_drag(mut s: App, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    if msg is .Drag { .. } {
+        s.hide_b = true
+        s.slide = true
+    }
+    apply_msg(mut s, msg.clone())
+    cmds
+}
+
 priv fn respond(mode: u8, src: u8, move e: ui.InputEvent) -> ui.Reply<Msg> {
     let down = e.kind is .Down { .. }
     let up = e.kind is .Up { .. }
@@ -322,7 +331,7 @@ priv fn draw_app(s: App, mut v: ui.View<Msg>) {
         26u8 => v.col("root", ui.Box { w: .Fixed(220.0), h: .Fixed(160.0) }, |mut v| {
             v.scroll("sc", ui.Box { w: .Fixed(200.0), h: .Fixed(80.0) }, |mut v| {
                 v.col("inner", ui.Box { w: .Fixed(200.0), h: .Fixed(280.0) }, |mut v| {
-                    v.col("A", ui.Box { w: .Fixed(200.0), h: .Fixed(60.0) }, |mut v| {
+                    v.col("A", ui.Box { w: .Fixed(200.0), h: .Fixed(if s.slide { 20.0 } else { 60.0 }) }, |mut v| {
                         if !s.hide_b {
                             v.on_drag(|ev: ui.DragEvent| -> Option<Msg> { .Some(.Drag { ev }) })
                         }
@@ -3057,6 +3066,55 @@ test "removing on_drag during Move or step_with reconciles input leave and froze
     wt.routing.freeze_pointer(wt.latch.routes())
     wt.input_with(mut app_t, .Down { x: at.x + 10.0, y: at.y + 10.0 }, app_draw, app_on)
     assert wt.eph.input_grip is .None && wt.eph.input_hover is .Some(_) && wt.input_pending_leave is .None
+}
+
+test "removing on_drag and shrinking A past a stationary pointer queues Leave after publish" {
+    let text = ui.OutlineText {}
+    let sh = ui.Window.headless(.Dark)
+    let a_path = ui.key("root").child("sc").child("inner").child("A")
+
+    // Staged AfterDraw removes on_drag and shrinks A past the stationary pointer.
+    let app_d = App { layout: 26u8, mode: 10u8 }
+    let wd = ui.Scene.open<Msg>(64u64, 220.0, 160.0)
+    wd.prefer(.Instant)
+    let _ = wd.step_with(app_d, mut sh, text, app_draw)
+    let ad = rect_of(wd, a_path)
+    let dx = ad.x + 40.0
+    let dy = ad.y + 40.0
+    wd.input_with(mut app_d, .Move { x: dx, y: dy }, app_draw, app_on)
+    let _ = wd.step_with(app_d, mut sh, text, app_draw)
+    wd.input_with(mut app_d, .Down { x: dx, y: dy }, app_draw, app_on)
+    assert wd.is_dragging() && wd.input_pending_leave is .None
+    wd.input_with(mut app_d, .Move { x: dx, y: dy }, app_draw, app_on_hide_slide_drag)
+    assert !wd.is_dragging() && count_ev(app_d, 1u8, 4u8) == 0u64 && wd.eph.input_hover is .Some(_)
+    let _ = wd.step_with(app_d, mut sh, text, app_draw)
+    assert wd.input_pending_leave is .Some(_) && wd.wants_frame_now()
+    wd.input_with(mut app_d, .Tick { now_ns: 16_000_000u64 }, app_draw, app_on)
+    assert count_ev(app_d, 1u8, 4u8) == 1u64 && wd.eph.input_hover is .None
+    wd.input_with(mut app_d, .Up { x: dx, y: dy }, app_draw, app_on)
+    assert count_ev(app_d, 1u8, 4u8) == 1u64
+    wd.input_with(mut app_d, .Move { x: dx, y: ad.y + 10.0 }, app_draw, app_on)
+    assert wd.eph.input_hover is .Some(_)
+
+    // Direct step_with removes on_drag and shrinks A; post-publish sync queues Leave.
+    let app_s = App { layout: 26u8, mode: 10u8 }
+    let ws = ui.Scene.open<Msg>(64u64, 220.0, 160.0)
+    ws.prefer(.Instant)
+    let _ = ws.step_with(app_s, mut sh, text, app_draw)
+    let as_ = rect_of(ws, a_path)
+    let sx = as_.x + 40.0
+    let sy = as_.y + 40.0
+    ws.input_with(mut app_s, .Move { x: sx, y: sy }, app_draw, app_on)
+    let _ = ws.step_with(app_s, mut sh, text, app_draw)
+    ws.input_with(mut app_s, .Down { x: sx, y: sy }, app_draw, app_on)
+    assert ws.is_dragging() && ws.input_pending_leave is .None
+    app_s.hide_b = true
+    app_s.slide = true
+    ws.invalidate()
+    let _ = ws.step_with(app_s, mut sh, text, app_draw)
+    assert !ws.is_dragging() && ws.input_pending_leave is .Some(_) && ws.wants_frame_now()
+    ws.input_with(mut app_s, .Tick { now_ns: 16_000_000u64 }, app_draw, app_on)
+    assert count_ev(app_s, 1u8, 4u8) == 1u64 && ws.eph.input_hover is .None
 }
 
 namespace ui.engine
